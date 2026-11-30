@@ -18480,3 +18480,13 @@ def naver_industry_debug(no: str = "", path: str = "stocks/industry"):
         }
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+# ══════════════════════════════════════════════════════════════════════════
+# 📚 JM 백과사전 프로그램 — 1번째 기능: 화·목·토 루틴 알람 (@jm_pedia_bot, 2026-11-30 JM)
+#    코드는 pedia_routine.py에 따로 있음 (주식 코드와 섞지 않으려고)
+# ══════════════════════════════════════════════════════════════════════════
+try:
+    import pedia_routine
+    pedia_routine.setup(app, supabase, now_kst)
+except Exception as _pedia_err:
+    print(f"[pedia_routine] 불러오기 실패 — 주식 기능은 그대로 작동: {_pedia_err}")
