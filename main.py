@@ -2798,7 +2798,8 @@ async def _daily_jobs_worker():
         ("swing_after_close", _run_swing_after_close, ()),
         ("theme_index", _run_theme_index_job, ()),
         ("inst_prefetch", _run_inst_prefetch, ()),
-        ("al_minute_save", _run_al_minute_save, ()),  # 🌙 20:06 통합(프리·애프터) 분봉 보관 (2026-11-24)
+        ("al_minute_save", _run_al_minute_save, ()),
+        ("daily_bars", _daily_bars_auto, ()),  # 🦀 마스터 검색기 — 서버 켜지면 일봉 메모리 적재 · 평일 20:10 이후 전 종목 일봉 갱신 (2026-12-01)  # 🌙 20:06 통합(프리·애프터) 분봉 보관 (2026-11-24)
         # ("weekly_review", _run_weekly_review, ()),  # 🛑 금요일 밤 주간 리포트도 끔 (2026-11-07 JM: 주말 리포트 필요 없음)
         ("krx_map", _run_krx_map_job, ()),
         ("new_listing", _run_new_listing_job, ()),
@@ -18114,6 +18115,377 @@ def weekly_review_endpoint(send: bool = False):
         tok, chat = bot("report")
         sent = send_telegram(text, tok, chat)
     return {"ok": True, "sent": sent, "text": text}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 🦀 마스터 검색기 2 (정배열 전환 · 세평 눌림) — 사부님 OPEN BOOK 복제 (2026-12-01 JM)
+# ──────────────────────────────────────────────────────────────────────────
+#   ① 전 종목 일봉(한투 J 정규장, 거래대금 포함) → Supabase daily_bars + 서버 메모리
+#   ② 세평선 = 역배열 최저점 봉(뉴기준봉)부터 Σ거래대금 ÷ Σ거래량  (= 분봉으로 쌓은 앵커드 VWAP)
+#      ±σ = 거래량 가중 표준편차 (평균가 = (고+저+종)/3)
+#   ③ 조건: 과거 20/60 역배열 → 현재 정배열(N봉 이내) · 60이평 N일 연속 상승 · 최저→최고 +X% ·
+#           +2σ 고점 돌파 이력 · 현재가 세평선 ±Y%
+#   검증 (2026-11-26 사부님 화면): 원익홀딩스 09-02 → 28,261 · 비나텍 09-03 → 89,644 · 대한항공 08-21 → 29,467
+# ══════════════════════════════════════════════════════════════════════════
+import numpy as _np
+
+_DB_KEEP_DAYS = 430          # 저장 기간 (달력일) ≈ 290거래일
+_db_store: dict = {}         # code → {"d": [...], "o","h","l","c","v","amt": np.array}
+_db_names: dict = {}         # code → name
+_db_state = {"loaded": False, "loading": False, "load_n": 0, "load_at": 0.0, "last_day": "",
+             "job": "", "running": False, "done": 0, "total": 0, "fail": 0, "started": 0.0, "finished": 0.0, "err": ""}
+
+
+def _db_universe() -> list:
+    """코스피·코스닥 보통주 (stock_fundamentals 목록) — 우선주·스팩 제외"""
+    rows, i = [], 0
+    while True:
+        r = supabase.table("stock_fundamentals").select("code,name").range(i, i + 999).execute().data or []
+        rows += r
+        if len(r) < 1000:
+            break
+        i += 1000
+    out = []
+    for x in rows:
+        c, n = str(x.get("code") or "").strip().upper(), str(x.get("name") or "").strip()
+        if not re.match(r"^[0-9A-Z]{6}$", c) or not n:
+            continue
+        if re.search(r"(우|우B|우C|\d우)$", n) or "스팩" in n or "SPAC" in n.upper() or "리츠" in n:
+            continue
+        out.append((c, n))
+        _db_names[c] = n
+    return out
+
+
+def _db_put(code: str, bars: list):
+    """메모리 저장 (날짜 순)"""
+    if not bars:
+        return
+    old = _db_store.get(code)
+    m = {}
+    if old:
+        for i, d in enumerate(old["d"]):
+            m[d] = (old["o"][i], old["h"][i], old["l"][i], old["c"][i], old["v"][i], old["amt"][i])
+    for b in bars:
+        m[b["date"]] = (b["open"], b["high"], b["low"], b["close"], b["volume"], b.get("amount") or 0)
+    ds = sorted(m)[-300:]
+    arr = _np.array([m[d] for d in ds], dtype=_np.float64)
+    _db_store[code] = {"d": ds, "o": arr[:, 0], "h": arr[:, 1], "l": arr[:, 2], "c": arr[:, 3], "v": arr[:, 4], "amt": arr[:, 5]}
+
+
+def _db_save_rows(code: str, bars: list):
+    rows = [{"code": code, "d": b["date"], "o": b["open"], "h": b["high"], "l": b["low"], "c": b["close"],
+             "v": int(b["volume"] or 0), "amt": int(b.get("amount") or 0)} for b in bars if b.get("close")]
+    for i in range(0, len(rows), 500):
+        supabase.table("daily_bars").upsert(rows[i:i + 500], on_conflict="code,d").execute()
+
+
+def _db_fetch_one(code: str, start: str, end: str) -> list:
+    for attempt in range(3):
+        try:
+            return _kis_daily_candles(code, start, end, "J")
+        except Exception as e:
+            if attempt == 2:
+                raise
+            time.sleep(0.8 * (attempt + 1))
+    return []
+
+
+def _db_job(mode: str = "update"):
+    """mode=full: 최근 430일 전부 · update: 최근 12일만 (매일 마감 후)"""
+    st = _db_state
+    if st["running"]:
+        return
+    st.update({"running": True, "job": mode, "done": 0, "fail": 0, "started": time.time(), "err": ""})
+    try:
+        uni = _db_universe()
+        st["total"] = len(uni)
+        end = now_kst().strftime("%Y-%m-%d")
+        days = _DB_KEEP_DAYS if mode == "full" else 12
+        start = (now_kst() - timedelta(days=days)).strftime("%Y-%m-%d")
+        for code, _nm in uni:
+            if mode == "update" and code not in _db_store and _db_state["loaded"]:
+                s_ = (now_kst() - timedelta(days=_DB_KEEP_DAYS)).strftime("%Y-%m-%d")  # 새로 들어온 종목은 전체
+            else:
+                s_ = start
+            try:
+                bars = _db_fetch_one(code, s_, end)
+                if bars:
+                    _db_save_rows(code, bars)
+                    _db_put(code, bars)
+            except Exception as e:
+                st["fail"] += 1
+                st["err"] = f"{code}: {str(e)[:120]}"
+            st["done"] += 1
+            time.sleep(0.07)  # 한투 초당 한도 여유
+        if _db_store:
+            st["last_day"] = max(v["d"][-1] for v in _db_store.values())
+        _ms_cache.clear()
+    except Exception as e:
+        st["err"] = str(e)[:200]
+    finally:
+        st.update({"running": False, "finished": time.time()})
+        print(f"[daily_bars] {mode} 끝 — {st['done']}/{st['total']} · 실패 {st['fail']} · {st['err']}")
+
+
+def _db_load_from_supabase():
+    """서버 재시작 후 Supabase → 메모리 (약 80만 줄, 1~2분)"""
+    st = _db_state
+    if st["loading"] or st["loaded"]:
+        return
+    st["loading"] = True
+    try:
+        _db_universe()
+        since = (now_kst() - timedelta(days=_DB_KEEP_DAYS)).strftime("%Y-%m-%d")
+        tmp: dict = {}
+        n = 0
+        codes = sorted(_db_names)
+        for i in range(0, len(codes), 3):  # 3종목씩 (종목당 약 300줄 → 한 번에 1,000줄 안)
+            grp = codes[i:i + 3]
+            r = (supabase.table("daily_bars").select("code,d,o,h,l,c,v,amt").in_("code", grp).gte("d", since)
+                 .order("d").limit(1000).execute().data or [])
+            for x in r:
+                tmp.setdefault(x["code"], []).append({"date": str(x["d"])[:10], "open": x["o"] or 0, "high": x["h"] or 0,
+                                                      "low": x["l"] or 0, "close": x["c"] or 0, "volume": x["v"] or 0,
+                                                      "amount": x["amt"] or 0})
+            n += len(r)
+            st["load_n"] = n
+        for code, bars in tmp.items():
+            _db_put(code, bars)
+        st.update({"loaded": True, "load_at": time.time(),
+                   "last_day": max((v["d"][-1] for v in _db_store.values()), default="")})
+        print(f"[daily_bars] 메모리 적재 {len(_db_store)}종목 · {n}줄")
+    except Exception as e:
+        st["err"] = f"load: {str(e)[:200]}"
+    finally:
+        st["loading"] = False
+
+
+def _daily_bars_auto():
+    """daily_jobs (5분마다): ① 서버 켜지면 메모리 적재 ② 평일 20:10~23:30 하루 1번 최근 12일 갱신"""
+    if not _db_state["loaded"] and not _db_state["loading"]:
+        threading.Thread(target=_db_load_from_supabase, daemon=True).start()
+        return
+    now = now_kst()
+    if now.weekday() >= 5 or not ((20, 10) <= (now.hour, now.minute) <= (23, 30)) or _db_state["running"]:
+        return
+    day = now.strftime("%Y-%m-%d")
+    if _brief_already_sent("job_daily_bars", day):
+        return
+    _mark_brief_sent("job_daily_bars", day)
+    mode = "full" if len(_db_store) < 500 else "update"
+    threading.Thread(target=_db_job, args=(mode,), daemon=True).start()
+
+
+@app.get("/api/daily-bars/status")
+def daily_bars_status():
+    st = dict(_db_state)
+    st["codes_in_memory"] = len(_db_store)
+    st["elapsed_min"] = round((time.time() - st["started"]) / 60, 1) if st["running"] else None
+    return st
+
+
+@app.get("/api/daily-bars/run")
+def daily_bars_run(mode: str = "full"):
+    """🦀 전 종목 일봉 받기 — mode=full(처음 1번, 약 15~25분) · update(최근 12일, 약 5분)"""
+    if _db_state["running"]:
+        return {"ok": False, "msg": "이미 받는 중", **daily_bars_status()}
+    threading.Thread(target=_db_job, args=("full" if mode == "full" else "update",), daemon=True).start()
+    return {"ok": True, "msg": f"{mode} 시작 — /api/daily-bars/status 로 진행 확인"}
+
+
+# ─────────────── 세평선 계산 ───────────────
+def _ma(x, n):
+    out = _np.full(len(x), _np.nan)
+    if len(x) >= n:
+        cs = _np.cumsum(_np.insert(x, 0, 0.0))
+        out[n - 1:] = (cs[n:] - cs[:-n]) / n
+    return out
+
+
+def _sep_series(b: dict, a: int):
+    """앵커 a부터 세평선(누적 거래대금/거래량) + σ (거래량 가중, 평균가 기준)"""
+    v = b["v"][a:]
+    amt = b["amt"][a:]
+    tp = (b["h"][a:] + b["l"][a:] + b["c"][a:]) / 3
+    amt = _np.where(amt > 0, amt, tp * v)  # 거래대금 없으면 평균가×거래량
+    cv, ca = _np.cumsum(v), _np.cumsum(amt)
+    vw = _np.where(cv > 0, ca / _np.maximum(cv, 1), tp)
+    cvp2 = _np.cumsum(v * tp * tp)
+    var = _np.where(cv > 0, cvp2 / _np.maximum(cv, 1) - vw * vw, 0)
+    sd = _np.sqrt(_np.maximum(var, 0))
+    return vw, sd
+
+
+def _master_eval(code: str, b: dict, lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0,
+                 band: float = 5, need_break: bool = True, explain: bool = False):
+    c, h, l = b["c"], b["h"], b["l"]
+    n = len(c)
+    why = {}
+    if n < 80:
+        return (None, {"bars": n, "이유": "일봉 부족"}) if explain else None
+    m20, m60 = _ma(c, 20), _ma(c, 60)
+    t = n - 1
+    jung = m20[t] > m60[t]
+    why["① 현재 정배열"] = bool(jung)
+    lo_i = max(60, n - lookback)
+    rev = [i for i in range(lo_i, n) if m20[i] < m60[i]]
+    why["① 역배열 있었음(N봉 안)"] = bool(rev)
+    if not explain and (not jung or not rev):
+        return None
+    # 뉴기준봉 = N봉 안에 걸친 역배열 구간들(구간 전체, N봉 밖으로 이어진 부분 포함) 중 최저가 봉
+    #   (대한항공: 10월 짧은 역배열이 있어도 8/21 큰 역배열 바닥을 씀 — 사부님 화면 기준)
+    if rev:
+        s = rev[0]
+        while s - 1 >= 59 and m20[s - 1] < m60[s - 1]:
+            s -= 1
+        idx = [i for i in range(s, n) if m20[i] < m60[i]]
+        a = idx[int(_np.argmin(l[idx]))]
+    else:
+        a = lo_i + int(_np.argmin(l[lo_i:n]))
+    vw, sd = _sep_series(b, a)
+    sep = float(vw[-1])
+    gap = (c[t] / sep - 1) * 100 if sep else 999
+    hi_i = a + int(_np.argmax(h[a:n]))
+    up = (h[hi_i] / l[a] - 1) * 100 if l[a] else 0
+    # 60이평 연속 상승일
+    streak = 0
+    for i in range(t, 60, -1):
+        if m60[i] > m60[i - 1]:
+            streak += 1
+        else:
+            break
+    # +kσ 고점 돌파 (앵커 다음 봉부터, σ>0)
+    brk = None
+    for k in range(1, n - a):
+        if sd[k] > 0 and h[a + k] > vw[k] + sigma * sd[k]:
+            brk = b["d"][a + k]
+            break
+    why.update({"뉴기준봉": b["d"][a], "② 60이평 연속상승": streak, "③ 최저→최고 %": round(up, 1),
+                f"④ +{sigma}σ 돌파": brk, "⑤ 세평 이격 %": round(gap, 2)})
+    ok = (jung and bool(rev) and streak >= ma60_days and up >= rise and (brk or not need_break) and abs(gap) <= band)
+    row = {"code": code, "name": _db_names.get(code, code), "date": b["d"][-1], "close": float(c[t]),
+           "pct": round((c[t] / c[t - 1] - 1) * 100, 2) if c[t - 1] else 0,
+           "amount_eok": round(float(b["amt"][t]) / 1e8, 1),
+           "anchor": b["d"][a], "anchor_low": float(l[a]), "sep": round(sep, 1), "gap": round(gap, 2),
+           "sd": round(float(sd[-1]), 1), "high": float(h[hi_i]), "high_date": b["d"][hi_i], "up": round(up, 1),
+           "break_date": brk, "ma60_streak": streak}
+    if explain:
+        return (row if ok else None), {**why, "통과": bool(ok), "row": row}
+    return row if ok else None
+
+
+_ms_cache: dict = {}
+
+
+@app.get("/api/master-scan")
+def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 5,
+                need_break: int = 1, sort: str = "gap", limit: int = 200):
+    """🦀 마스터 조건검색기 2 (정배열 전환·세평 눌림) — 사부님 기본값: 65봉 · 5일 · +30% · +2σ · ±5%"""
+    st = _db_state
+    if not _db_store:
+        if not st["loading"] and not st["loaded"]:
+            threading.Thread(target=_db_load_from_supabase, daemon=True).start()
+        return {"ok": False, "msg": "일봉 불러오는 중 — 1~2분 뒤 다시 (처음이면 /api/daily-bars/run?mode=full)",
+                "loading": st["loading"], "load_n": st["load_n"]}
+    key = (lookback, ma60_days, rise, sigma, band, need_break, st["last_day"], len(_db_store))
+    hit = _ms_cache.get(key)
+    if hit and time.time() - hit[0] < 600:
+        rows = hit[1]
+    else:
+        rows = []
+        for code, b in list(_db_store.items()):
+            try:
+                r = _master_eval(code, b, lookback, ma60_days, rise, sigma, band, bool(need_break))
+                if r:
+                    rows.append(r)
+            except Exception:
+                pass
+        _ms_cache[key] = (time.time(), rows)
+    keyf = {"gap": lambda r: abs(r["gap"]), "amount": lambda r: -r["amount_eok"], "up": lambda r: -r["up"],
+            "pct": lambda r: -r["pct"]}.get(sort, lambda r: abs(r["gap"]))
+    rows = sorted(rows, key=keyf)
+    return {"ok": True, "count": len(rows), "scanned": len(_db_store), "universe": len(_db_names), "last_day": st["last_day"],
+            "params": {"lookback": lookback, "ma60_days": ma60_days, "rise": rise, "sigma": sigma, "band": band, "need_break": need_break},
+            "rows": rows[:limit]}
+
+
+@app.get("/api/master-scan/why")
+def master_scan_why(code: str, lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 5):
+    """한 종목이 왜 통과/탈락했는지 조건별로"""
+    code = code.strip().upper()
+    b = _db_store.get(code)
+    if not b:
+        return {"ok": False, "msg": "메모리에 없는 종목 (일봉 적재 전이거나 목록 밖)"}
+    _, why = _master_eval(code, b, lookback, ma60_days, rise, sigma, band, True, explain=True)
+    return {"ok": True, "code": code, "name": _db_names.get(code), "why": why}
+
+
+@app.get("/api/sepyeong")
+def sepyeong(code: str, anchor: str = "", mkt: str = "J", days: int = 300):
+    """📏 세평선 + ±1·2·3σ 시계열 (차트용·검증용). anchor 비우면 마스터 검색기 규칙(역배열 최저점)으로 자동.
+    mkt: J(KRX 정규장) · UN(통합, 한투 지원 시) — 메모리 대신 한투에서 바로 받아서 계산"""
+    code = code.strip().upper()
+    try:
+        end = now_kst().strftime("%Y-%m-%d")
+        start = (now_kst() - timedelta(days=max(120, min(days, 900)) * 1.45)).strftime("%Y-%m-%d")
+        if mkt == "J" and code in _db_store and not anchor:
+            b = _db_store[code]
+        else:
+            bars = _kis_daily_candles(code, start, end, mkt)
+            if not bars:
+                return {"ok": False, "msg": f"한투 {mkt} 일봉 없음"}
+            arr = _np.array([(x["open"], x["high"], x["low"], x["close"], x["volume"], x.get("amount") or 0) for x in bars], dtype=_np.float64)
+            b = {"d": [x["date"] for x in bars], "o": arr[:, 0], "h": arr[:, 1], "l": arr[:, 2], "c": arr[:, 3], "v": arr[:, 4], "amt": arr[:, 5]}
+        if anchor:
+            idx = [i for i, d in enumerate(b["d"]) if d >= anchor[:10]]
+            if not idx:
+                return {"ok": False, "msg": "앵커 날짜가 범위 밖"}
+            a = idx[0]
+            why = {"뉴기준봉": b["d"][a], "지정": True}
+        else:
+            _, why = _master_eval(code, b, explain=True)
+            if "뉴기준봉" not in why:
+                return {"ok": False, "msg": "자동 앵커 못 찾음", "why": why}
+            a = b["d"].index(why["뉴기준봉"])
+        vw, sd = _sep_series(b, a)
+        ser = [{"date": b["d"][a + k], "sep": round(float(vw[k]), 1), "sd": round(float(sd[k]), 1), "close": float(b["c"][a + k]),
+                "high": float(b["h"][a + k]), "low": float(b["l"][a + k])} for k in range(len(vw))]
+        pre = [{"date": b["d"][i], "close": float(b["c"][i]), "high": float(b["h"][i]), "low": float(b["l"][i])}
+               for i in range(max(0, a - 40), a)]  # 기준봉 앞 40봉도 같이 (흐름 보기용)
+        return {"ok": True, "code": code, "name": _db_names.get(code), "mkt": mkt, "anchor": b["d"][a],
+                "anchor_low": float(b["l"][a]), "sep": ser[-1]["sep"], "sd": ser[-1]["sd"], "close": float(b["c"][-1]),
+                "gap": round((b["c"][-1] / ser[-1]["sep"] - 1) * 100, 2) if ser[-1]["sep"] else None,
+                "last_date": b["d"][-1], "series": pre + ser, "why": {k: v for k, v in why.items() if k != "row"}}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+
+
+@app.get("/api/sepyeong/check")
+def sepyeong_check(upto: str = "2026-11-26"):
+    """✅ 사부님 화면(11/26) 값과 대조 — J(정규장)·UN(통합) 둘 다"""
+    cases = [("030530", "원익홀딩스", "2026-09-02", 28261), ("126340", "비나텍", "2026-09-03", 89644),
+             ("003490", "대한항공", "2026-08-21", 29467), ("042510", "라온시큐어", "2026-08-25", 16152),
+             ("267850", "아시아나IDT", "2026-10-15", 13257), ("005500", "삼진제약", "2026-08-21", 19189)]
+    out = []
+    for code, nm, anc, target in cases:
+        row = {"name": nm, "anchor": anc, "사부님": target}
+        for mkt in ("J", "UN"):
+            try:
+                bars = [x for x in _kis_daily_candles(code, anc, upto, mkt) if x["date"] <= upto]
+                v = sum(x["volume"] for x in bars)
+                amt = sum((x.get("amount") or 0) for x in bars)
+                if v and amt:
+                    s = amt / v
+                    row[mkt] = round(s, 1)
+                    row[f"{mkt}_오차%"] = round((s / target - 1) * 100, 3)
+                else:
+                    row[mkt] = None
+            except Exception as e:
+                row[mkt] = f"실패: {str(e)[:60]}"
+            time.sleep(0.15)
+        out.append(row)
+    return {"ok": True, "upto": upto, "rows": out}
 
 
 @app.get("/api/ping")
