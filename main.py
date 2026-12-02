@@ -2799,7 +2799,9 @@ async def _daily_jobs_worker():
         ("theme_index", _run_theme_index_job, ()),
         ("inst_prefetch", _run_inst_prefetch, ()),
         ("al_minute_save", _run_al_minute_save, ()),
-        ("daily_bars", _daily_bars_auto, ()),  # 🦀 마스터 검색기 — 서버 켜지면 일봉 메모리 적재 · 평일 20:10 이후 전 종목 일봉 갱신 (2026-12-01)  # 🌙 20:06 통합(프리·애프터) 분봉 보관 (2026-11-24)
+        ("daily_bars", _daily_bars_auto, ()),
+        ("tick_archive", _tick_archive_auto, ()),
+        ("gmin_save", _run_gmin_save, ()),  # 🌅 07:10 해외 1분봉(프리·애프터) 보관 → 20거래일 뒤 PC로 (2026-12-02)  # 💾 23:40 정밀 체결 기록 → PC 보관 + 오래된 날짜 Supabase 정리 (2026-12-02)  # 🦀 마스터 검색기 — 서버 켜지면 일봉 메모리 적재 · 평일 20:10 이후 전 종목 일봉 갱신 (2026-12-01)  # 🌙 20:06 통합(프리·애프터) 분봉 보관 (2026-11-24)
         # ("weekly_review", _run_weekly_review, ()),  # 🛑 금요일 밤 주간 리포트도 끔 (2026-11-07 JM: 주말 리포트 필요 없음)
         ("krx_map", _run_krx_map_job, ()),
         ("new_listing", _run_new_listing_job, ()),
@@ -2883,6 +2885,163 @@ async def _start_ws_worker():
     asyncio.create_task(_daily_jobs_worker())
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# 💾 정밀 세력평단 체결 기록(tick_minute_flow) → PC 보관 (2026-12-02 JM)
+#   Supabase = 최근 TICK_KEEP_DAYS 거래일만 (사이트 빠르게) · 그보다 오래된 건 PC SQLite에 전부 (2TB, 10년+)
+#   ① 매일 23:40 PC가 어제까지 날짜를 통째로 복사 → 날짜별 줄 수 보고
+#   ② 서버는 PC 줄 수 == Supabase 줄 수 인 날짜만, 보관 기간 지난 것만 Supabase에서 지움
+#   ③ 지운 날짜를 조회하면 PC에 물어봐서(tick_rows) 그대로 계산
+# ══════════════════════════════════════════════════════════════════════════
+TICK_KEEP_DAYS = int(os.getenv("TICK_KEEP_DAYS", "20"))
+_tick_arc = {"last": None, "deleted": [], "err": "", "asked_at": 0.0}
+
+
+def _tick_cutoff() -> str:
+    """오늘 빼고 최근 TICK_KEEP_DAYS 평일 중 가장 오래된 날 — 이보다 이전 날짜만 지울 수 있음"""
+    d, n = now_kst().date(), 0
+    while n < TICK_KEEP_DAYS:
+        d -= timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return d.strftime("%Y-%m-%d")
+
+
+def _tick_remote_count(day: str) -> int:
+    return supabase.table("tick_minute_flow").select("stock_code", count="exact").eq("trade_date", day).limit(1).execute().count or 0
+
+
+def _tick_archive_on_result(payload: dict):
+    def work():
+        cut = _tick_cutoff()
+        deleted = []
+        for day, c in sorted((payload.get("days") or {}).items()):
+            try:
+                if day >= cut or not c.get("local") or c.get("local") != c.get("remote"):
+                    continue
+                if _tick_remote_count(day) != c["local"]:  # 복사 뒤에 바뀌었으면 다음번에
+                    continue
+                supabase.table("tick_minute_flow").delete().eq("trade_date", day).execute()
+                deleted.append(day)
+            except Exception as e:
+                _tick_arc["err"] = f"{day}: {str(e)[:150]}"
+        # 📊 분봉 저장분(minute_candles_cache)도: PC에 있는 것 중 보관 기간 지난 것만 Supabase에서 지움
+        m_del = 0
+        by_day: dict = {}
+        for code_, day_ in payload.get("minute_have") or []:
+            if day_ < cut:
+                by_day.setdefault(day_, []).append(code_)
+        for day_, codes_ in by_day.items():
+            for i in range(0, len(codes_), 50):
+                try:
+                    supabase.table("minute_candles_cache").delete().eq("day", day_).in_("code", codes_[i:i + 50]).execute()
+                    m_del += len(codes_[i:i + 50])
+                except Exception as e:
+                    _tick_arc["err"] = f"분봉 {day_}: {str(e)[:120]}"
+        _tick_arc["minute_deleted"] = m_del
+        have_ = [tuple(x) for x in payload.get("minute_have") or []]
+        if have_:
+            _pc_minute_have.update(have_)
+            try:
+                supabase.table("brief_cache").upsert({"key": "pc_minute_have", "data": sorted(_pc_minute_have),
+                                                      "updated_at": now_kst().isoformat()}).execute()
+            except Exception:
+                pass
+        _tick_arc["deleted"] = deleted
+        _tick_arc["last"] = {"at": now_kst().strftime("%m-%d %H:%M"), "days": len(payload.get("days") or {}), "pc_mb": payload.get("mb"),
+                             "sec": payload.get("sec"), "deleted": len(deleted), "cutoff": cut,
+                             "minute_copied": payload.get("minute_copied"), "minute_pc": len(payload.get("minute_have") or []), "minute_deleted": m_del}
+        try:
+            supabase.table("brief_cache").upsert({"key": "tick_archive", "data": _tick_arc["last"], "updated_at": now_kst().isoformat()}).execute()
+        except Exception:
+            pass
+        print(f"[tick_archive] PC 보관 {len(payload.get('days') or {})}일 · {payload.get('mb')}MB · Supabase에서 {len(deleted)}일 삭제 (기준 {cut} 이전)")
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _tick_archive_auto():
+    """평일 23:40~23:59 하루 1번 PC에 보관 맡김"""
+    now = now_kst()
+    if now.weekday() >= 5 or not ((23, 40) <= (now.hour, now.minute) <= (23, 59)) or time.time() - _bpc["alive_at"] > 60:
+        return
+    day = now.strftime("%Y-%m-%d")
+    if _brief_already_sent("job_tick_archive", day):
+        return
+    _mark_brief_sent("job_tick_archive", day)
+    with _bpc_lock:
+        _bpc["tasks"].append({"kind": "tick_archive"})
+    _tick_arc["asked_at"] = time.time()
+
+
+@app.get("/api/tick-archive/run")
+def tick_archive_run():
+    """💾 지금 바로 PC 보관 시작 (처음엔 8월부터 전부 — 10~30분, 추측)"""
+    if time.time() - _bpc["alive_at"] > 60:
+        return {"ok": False, "msg": "PC(세력트래커)가 꺼져 있어요"}
+    with _bpc_lock:
+        _bpc["tasks"].append({"kind": "tick_archive"})
+    _tick_arc["asked_at"] = time.time()
+    return {"ok": True, "msg": "PC에 맡김 — 끝나면 /api/tick-archive/status", "keep_days": TICK_KEEP_DAYS, "cutoff": _tick_cutoff()}
+
+
+@app.get("/api/tick-archive/status")
+def tick_archive_status():
+    last = _tick_arc["last"]
+    if not last:
+        try:
+            r = supabase.table("brief_cache").select("data").eq("key", "tick_archive").limit(1).execute().data
+            last = r[0]["data"] if r else None
+        except Exception:
+            pass
+    return {"keep_days": TICK_KEEP_DAYS, "cutoff": _tick_cutoff(), "last": last, "deleted_now": _tick_arc["deleted"],
+            "err": _tick_arc["err"], "pc_alive": time.time() - _bpc["alive_at"] < 60,
+            "asked_min_ago": round((time.time() - _tick_arc["asked_at"]) / 60, 1) if _tick_arc["asked_at"] else None}
+
+
+_pc_minute_have: set = set()  # PC에 보관된 (key, day) — 없는 걸 괜히 PC에 묻지 않게
+
+
+def _pc_minute_have_load():
+    if _pc_minute_have:
+        return
+    try:
+        r = supabase.table("brief_cache").select("data").eq("key", "pc_minute_have").limit(1).execute().data
+        for k_, d_ in (r[0]["data"] if r else []) or []:
+            _pc_minute_have.add((k_, d_))
+    except Exception:
+        pass
+
+
+def _minute_from_pc(key: str, day: str, wait: int = 8):
+    """📊 Supabase에서 지운 지난 날짜 분봉 → PC 보관분 (key = 종목코드 · 종목코드@UN · US:심볼:1m1)"""
+    _pc_minute_have_load()
+    if (key, day) not in _pc_minute_have or time.time() - _bpc["alive_at"] > 60:
+        return None
+    asked = time.time()
+    with _bpc_lock:
+        _bpc["tasks"].insert(0, {"kind": "minute_rows", "code": key, "date": day})  # 화면 보는 중이라 맨 앞으로
+    while time.time() - asked < wait:
+        r = _pc_task_results.get("minute_rows")
+        if r and r.get("got", 0) > asked and r.get("code") == key and r.get("date") == day:
+            return r.get("candles") or None
+        time.sleep(0.3)
+    return None
+
+
+def _tick_rows_from_pc(code: str, day: str, market: str = "", wait: int = 25) -> list:
+    """Supabase에서 지운 날짜 → PC 보관분 (PC가 꺼져 있으면 빈 값)"""
+    if day >= _tick_cutoff() or time.time() - _bpc["alive_at"] > 60:
+        return []
+    asked = time.time()
+    with _bpc_lock:
+        _bpc["tasks"].append({"kind": "tick_rows", "code": code, "date": day, "market": market})
+    while time.time() - asked < wait:
+        r = _pc_task_results.get("tick_rows")
+        if r and r.get("got", 0) > asked and r.get("code") == code and r.get("date") == day and r.get("market", "") == market:
+            return r.get("rows") or []
+        time.sleep(0.5)
+    return []
+
+
 @app.get("/api/tick-avg")
 def tick_avg_endpoint(code: str, market: str = "KRX", date: str = "", start: str = "", end: str = ""):
     """
@@ -2900,6 +3059,8 @@ def tick_avg_endpoint(code: str, market: str = "KRX", date: str = "", start: str
             .order("minute", desc=False)
         )
         rows = query.execute().data
+        if not rows and trade_date < now_kst().strftime("%Y-%m-%d"):
+            rows = _tick_rows_from_pc(code, trade_date, market)  # 💾 Supabase에서 지운 날짜면 PC 보관분
         if start:
             rows = [r for r in rows if r["minute"] >= start]
         if end:
@@ -2981,7 +3142,10 @@ def tick_avg_combined_endpoint(code: str, date: str = ""):
             .order("minute", desc=False)
             .execute()
         )
-        rows = [r for r in res.data if _in_combined_session(r)]
+        data_ = res.data
+        if not data_ and trade_date < now_kst().strftime("%Y-%m-%d"):
+            data_ = _tick_rows_from_pc(code, trade_date, "")  # 💾 Supabase에서 지운 날짜면 PC 보관분
+        rows = [r for r in data_ if _in_combined_session(r)]
         if not rows:
             return {
                 "error": "해당 날짜의 프리마켓·정규장·애프터마켓 구간에 누적된 정밀 데이터가 없습니다."
@@ -10915,8 +11079,101 @@ def us_owner_endpoint(symbol: str, fresh: int = 0):
     return out
 
 
+_gmin_mem: dict = {}       # (symbol, interval, prepost) → (at, out)
+_gmin_viewed: dict = {}    # 해외 분봉을 본 종목 → 밤에 보관 대상
+
+
+def _gmin_key(symbol: str, interval: str, prepost: int) -> str:
+    return f"US:{symbol.upper()}:{interval}{1 if prepost else 0}"
+
+
+def _gmin_save_days(symbol: str, interval: str, prepost: int, out: dict):
+    """끝난 날짜(현지 기준 오늘 제외)를 minute_candles_cache에 보관 → 20거래일 지나면 PC로 옮겨짐"""
+    k = _gmin_key(symbol, interval, prepost)
+    days = out.get("days") or []
+    for d in days[:-1]:  # 마지막 날 = 진행 중일 수 있어서 뺌
+        if len(d.get("candles") or []) < 50:
+            continue
+        try:
+            supabase.table("minute_candles_cache").upsert({"code": k, "day": d["date"], "candles": d["candles"]}).execute()
+        except Exception as e:
+            print(f"[gmin_save] {k} {d['date']} 실패: {e}")
+
+
+def _gmin_hist(symbol: str, interval: str, prepost: int, have: set, hist: int) -> list:
+    """야후가 안 주는 오래된 날짜(1분봉 7일 넘게) → 보관분(Supabase → PC)에서 이어붙임"""
+    k = _gmin_key(symbol, interval, prepost)
+    out = []
+    try:
+        since = (now_kst() - timedelta(days=int(hist * 1.5) + 3)).strftime("%Y-%m-%d")
+        rows = supabase.table("minute_candles_cache").select("day,candles").eq("code", k).gte("day", since).order("day").execute().data or []
+        for r in rows:
+            d = str(r["day"])[:10]
+            if d not in have and r.get("candles"):
+                out.append({"date": d, "candles": r["candles"]})
+                have.add(d)
+    except Exception:
+        pass
+    _pc_minute_have_load()
+    since = (now_kst() - timedelta(days=int(hist * 1.5) + 3)).strftime("%Y-%m-%d")
+    for k_, d_ in sorted(_pc_minute_have):
+        if k_ == k and d_ >= since and d_ not in have:
+            cs = _minute_from_pc(k_, d_)
+            if cs:
+                out.append({"date": d_, "candles": cs})
+                have.add(d_)
+    return out
+
+
 @app.get("/api/global-minute")
-def global_minute_endpoint(symbol: str, interval: str = "1m", prepost: int = 0):
+def global_minute_endpoint(symbol: str, interval: str = "1m", prepost: int = 0, hist: int = 0):
+    """hist=N → 야후 7일보다 오래된 날짜도 보관분에서 N거래일까지 이어붙임 (2026-12-02)"""
+    mk = (symbol.upper(), interval, 1 if prepost else 0)
+    _gmin_viewed[mk] = time.time()
+    hit = _gmin_mem.get(mk)
+    if hit and time.time() - hit[0] < 60 and not hist:  # ⚡ 60초 안에 다시 보면 바로 (2026-12-02)
+        return hit[1]
+    out = _global_minute_raw(symbol, interval, prepost)
+    if out.get("ok"):
+        _gmin_mem[mk] = (time.time(), out)
+        if len(_gmin_mem) > 500:
+            _gmin_mem.clear()
+    if hist and out.get("ok"):
+        have = {d["date"] for d in out.get("days") or []}
+        old = _gmin_hist(symbol, interval, prepost, have, hist)
+        if old:
+            out = {**out, "days": sorted(old + list(out.get("days") or []), key=lambda d: d["date"])[-max(hist, len(out.get("days") or [])):]}
+    return out
+
+
+def _run_gmin_save():
+    """🌅 평일 아침 07:10~07:40 (미국 장 끝난 뒤) 하루 1번 — 해외 관심종목 + 어제 본 종목 1분봉(프리·애프터 포함) 보관"""
+    now = now_kst()
+    if now.weekday() in (0, 6) or not ((7, 10) <= (now.hour, now.minute) <= (7, 40)):  # 화~토 아침 = 미국 월~금 마감 뒤
+        return
+    day = now.strftime("%Y-%m-%d")
+    if _brief_already_sent("job_gmin_save", day):
+        return
+    _mark_brief_sent("job_gmin_save", day)
+    syms = {(r["symbol"].upper(), "1m", 1) for r in _global_watch_rows() if r.get("symbol")}
+    syms |= {k for k, t in _gmin_viewed.items() if time.time() - t < 3 * 86400}
+
+    def work():
+        n = 0
+        for sym, itv, pp in list(syms)[:150]:
+            try:
+                out = _global_minute_raw(sym, itv, pp)
+                if out.get("ok"):
+                    _gmin_save_days(sym, itv, pp, out)
+                    n += 1
+            except Exception:
+                pass
+            time.sleep(0.3)
+        print(f"[gmin_save] 해외 분봉 {n}/{len(syms)}종목 보관")
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _global_minute_raw(symbol: str, interval: str = "1m", prepost: int = 0):
     """해외 종목 분봉 (야후, 최근 7일 1분봉 / 60일 5분봉) — 현지 시각으로 날짜별 묶음
     prepost=1 → 🌅 프리마켓 · 🌙 애프터마켓 포함 (2026-11-23 해외 데이 트레이딩) · 봉마다 sess = pre / reg / post"""
     try:
@@ -12169,6 +12426,11 @@ def _minute_day_cached(code: str, day: str, market: str = "J") -> dict:
                     return out
             except Exception:
                 pass
+            pc = _minute_from_pc(f"{code}@UN", day)  # 💾 오래된 날짜 → PC 보관분
+            if pc:
+                out = {"ok": True, "candles": pc, "cached": True, "src": "al", "via": "pc"}
+                _minute_mem[key] = (time.time(), out)
+                return out
         out = None
         if day == today:
             # 2026-11-24 JM: 한투 통합(UN) 분봉은 값이 엉망(전일 종가로 평평 · 1~2개만) → 직접 합침
@@ -12222,6 +12484,11 @@ def _minute_day_cached(code: str, day: str, market: str = "J") -> dict:
                 return out
         except Exception:
             pass
+        pc = _minute_from_pc(code, day)  # 💾 오래된 날짜 → PC 보관분
+        if pc:
+            out = {"ok": True, "candles": pc, "cached": True, "via": "pc"}
+            _minute_mem[key] = (time.time(), out)
+            return out
     out = stock_minute_by_date_endpoint(code, day)
     if out.get("ok") and out.get("candles"):
         full = _minute_complete(out["candles"])
@@ -12281,11 +12548,19 @@ def _run_al_minute_save():
     for k in ("big", "kkot", "yeok", "newvol"):
         codes += [x["code"] for x in d.get(k, []) or []]
         codes += [x["code"] for x in d.get(f"{k}_removed", []) or []]
-    todo = [c for c in dict.fromkeys(codes) if c][:200]
+    try:  # 🦀 마스터 검색기 결과도 (2026-12-02)
+        codes += [r_["code"] for r_ in (_ms_pc.get(_ms_key(MS_DEFAULT)) or {}).get("rows") or []]
+    except Exception:
+        pass
+    todo = [c for c in dict.fromkeys(codes) if c][:300]
 
     def work():
         ok = 0
         for c in todo:
+            try:
+                _minute_day_cached(c, day, "J")  # ⚡ 정규장 1분봉도 미리 (다음 날 열면 바로 뜸 · 2026-12-02)
+            except Exception:
+                pass
             try:
                 _kiwoom_minute_al(c, [day], wait=15)  # 🌙 키움(PC) 먼저 — 받으면 결과 처리에서 바로 DB 보관
                 if (c, day) in _kal:
@@ -17283,7 +17558,11 @@ def pc_task_result(payload: dict):
         payload["받은종목"] = len(_min_store)
     _pc_task_results[kind] = {**payload, "got": time.time()}
     if kind == "daily_al":  # 🟢 키움 일봉 보관 — 통합(_AL) / KRX 정규장("") (2026-11-05)
-        if _db_on_kiwoom_result(payload.get("data") or {}, payload.get("suffix", "_AL")):
+        if payload.get("local"):
+            # 🦀 2026-12-02 JM: 마스터 일봉은 PC(SQLite)에 저장 — 서버엔 받은 종목 목록·개수만 옴
+            _db_pending.difference_update(set(payload.get("codes") or []) | set(payload.get("fail") or []))
+            _db_state["saved_rows"] = _db_state.get("saved_rows", 0) + int(payload.get("saved") or 0)
+        elif _db_on_kiwoom_result(payload.get("data") or {}, payload.get("suffix", "_AL")):
             # 🦀 마스터 검색기용 대량 일봉 (2026-12-02) — 메모리 폭주 안 하게 일반 보관·결과 기록에서 빼기
             _pc_task_results[kind] = {k: v for k, v in payload.items() if k != "data"} | {"got": time.time(), "master": True}
         else:
@@ -17291,6 +17570,12 @@ def pc_task_result(payload: dict):
             for code, rows in (payload.get("data") or {}).items():
                 if rows:
                     store[code] = (time.time(), sorted(rows, key=lambda x: x["date"]))
+    if kind == "master_scan":  # 🦀 PC 마스터 검색 결과 (2026-12-02)
+        _ms_pc_on_result(payload)
+    if kind == "tick_archive" and "days" in payload:  # 💾 PC 체결 기록 보관 끝 (2026-12-02)
+        _tick_archive_on_result(payload)
+    if kind == "tick_rows":  # 큰 데이터라 결과 기록은 그대로 두되 오래 안 남게
+        pass
     if kind == "vp20" and payload.get("code"):
         _vp20[payload["code"]] = {"day": now_kst().strftime("%Y-%m-%d"), "rows": payload.get("rows", []), "asked": time.time()}
     if kind == "hold" and payload.get("code"):  # 📦 창구별 보유 잔량 (2026-11-22) — 중간 결과(partial)도 바로 저장
@@ -18241,7 +18526,7 @@ def _db_job_kiwoom():
         _db_pending.update(chunk)
         asked = time.time()
         with _bpc_lock:
-            _bpc["tasks"].append({"kind": "daily_al", "codes": chunk, "suffix": DB_SUFFIX})
+            _bpc["tasks"].append({"kind": "daily_al", "codes": chunk, "suffix": DB_SUFFIX, "local": 1})  # PC SQLite에 저장
         while time.time() - asked < 240:  # 결과 기다림 (40종목 ≈ 20~40초)
             r = _pc_task_results.get("daily_al")
             if r and r.get("got", 0) > asked and not (set(chunk) & _db_pending):
@@ -18262,9 +18547,11 @@ def _db_job(mode: str = "update"):
     if st["running"]:
         return
     if DB_SOURCE == "kiwoom":
-        st.update({"running": True, "job": f"kiwoom{DB_SUFFIX or '_KRX'}", "done": 0, "fail": 0, "started": time.time(), "err": ""})
+        st.update({"running": True, "job": f"kiwoom{DB_SUFFIX or '_KRX'}", "done": 0, "fail": 0, "started": time.time(), "err": "",
+                   "saved_rows": 0})
         try:
             _db_job_kiwoom()
+            _ms_pc_ask(MS_DEFAULT, wait=180)  # 다 받으면 PC가 사부님 기본값으로 검색 → 결과 저장
             if _db_store:
                 st["last_day"] = max(v["d"][-1] for v in _db_store.values())
             _ms_cache.clear()
@@ -18341,8 +18628,9 @@ def _db_load_from_supabase():
 
 def _daily_bars_auto():
     """daily_jobs (5분마다): ① 서버 켜지면 메모리 적재 ② 평일 20:10~23:30 하루 1번 최근 12일 갱신"""
-    if not _db_state["loaded"] and not _db_state["loading"]:
-        threading.Thread(target=_db_load_from_supabase, daemon=True).start()
+    if not _db_state["loaded"]:
+        _db_state["loaded"] = True
+        threading.Thread(target=_ms_pc_restore, daemon=True).start()
         return
     now = now_kst()
     if now.weekday() >= 5 or not ((20, 10) <= (now.hour, now.minute) <= (22, 0)) or _db_state["running"]:
@@ -18351,14 +18639,14 @@ def _daily_bars_auto():
     if _brief_already_sent("job_daily_bars", day):
         return
     _mark_brief_sent("job_daily_bars", day)
-    mode = "full" if len(_db_store) < 500 else "update"
-    threading.Thread(target=_db_job, args=(mode,), daemon=True).start()
+    threading.Thread(target=_db_job, args=("full",), daemon=True).start()
 
 
 @app.get("/api/daily-bars/status")
 def daily_bars_status():
     st = dict(_db_state)
     st["codes_in_memory"] = len(_db_store)
+    st["저장 위치"] = "PC (C:\\add\\files\\data\\daily_bars.sqlite)" if DB_SOURCE == "kiwoom" else "Supabase"
     st["source"] = f"{DB_SOURCE}{DB_SUFFIX if DB_SOURCE == 'kiwoom' else ' J'}"
     st["pending"] = len(_db_pending)
     st["pc_alive"] = time.time() - _bpc["alive_at"] < 60
@@ -18458,37 +18746,98 @@ def _master_eval(code: str, b: dict, lookback: int = 65, ma60_days: int = 5, ris
 
 
 _ms_cache: dict = {}
+MS_DEFAULT = {"lookback": 65, "ma60_days": 5, "rise": 30, "sigma": 2.0, "band": 5, "need_break": 1}
+_ms_pc: dict = {}   # 조건 키 → {"at", "rows", "scanned", "last_day", "params", "stats"}
+
+
+def _ms_key(p: dict) -> str:
+    q = {**MS_DEFAULT, **(p or {})}
+    return f"{int(q['lookback'])}|{int(q['ma60_days'])}|{float(q['rise'])}|{float(q['sigma'])}|{float(q['band'])}|{int(q['need_break'])}"
+
+
+def _ms_pc_on_result(payload: dict):
+    if payload.get("error"):
+        _db_state["err"] = f"PC 검색: {str(payload['error'])[:150]}"
+        return
+    if not _db_names:
+        try:
+            _db_universe()
+        except Exception:
+            pass
+    rows = []
+    for r in payload.get("rows") or []:
+        r = dict(r)
+        r["name"] = _db_names.get(r["code"], r["code"])
+        r["amount_eok"] = round((r.get("close") or 0) * (r.get("vol") or 0) / 1e8, 1)  # 근사 거래대금 (종가×거래량)
+        rows.append(r)
+    k = _ms_key(payload.get("params") or {})
+    rec = {"at": time.time(), "rows": rows, "scanned": payload.get("scanned"), "last_day": payload.get("last_day"),
+           "params": payload.get("params"), "stats": payload.get("stats"), "sec": payload.get("sec")}
+    _ms_pc[k] = rec
+    if payload.get("stats"):
+        _db_state["pc_db"] = payload["stats"]
+    if payload.get("last_day"):
+        _db_state["last_day"] = payload["last_day"]
+    if k == _ms_key(MS_DEFAULT):
+        try:
+            supabase.table("brief_cache").upsert({"key": "master_scan", "data": rec, "updated_at": now_kst().isoformat()}).execute()
+        except Exception:
+            pass
+
+
+def _ms_pc_restore():
+    try:
+        r = supabase.table("brief_cache").select("data").eq("key", "master_scan").limit(1).execute().data
+        if r and r[0].get("data"):
+            d = r[0]["data"]
+            _ms_pc[_ms_key(d.get("params") or {})] = d
+            _db_state["last_day"] = d.get("last_day") or ""
+            _db_state["pc_db"] = d.get("stats")
+    except Exception as e:
+        print(f"[master] 지난 결과 불러오기 실패: {e}")
+
+
+def _ms_pc_ask(p: dict, wait: int = 45):
+    """PC에 검색 맡기고 결과 기다림 (PC가 일봉 받는 중이면 그 사이에 끼워서 처리됨)"""
+    if time.time() - _bpc["alive_at"] > 60:
+        return None
+    k = _ms_key(p)
+    asked = time.time()
+    with _bpc_lock:
+        _bpc["tasks"].append({"kind": "master_scan", "params": {**MS_DEFAULT, **p}})
+    while time.time() - asked < wait:
+        rec = _ms_pc.get(k)
+        if rec and rec["at"] > asked:
+            return rec
+        time.sleep(1)
+    return None
 
 
 @app.get("/api/master-scan")
 def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 5,
-                need_break: int = 1, sort: str = "gap", limit: int = 200):
-    """🦀 마스터 조건검색기 2 (정배열 전환·세평 눌림) — 사부님 기본값: 65봉 · 5일 · +30% · +2σ · ±5%"""
-    st = _db_state
-    if not _db_store:
-        if not st["loading"] and not st["loaded"]:
-            threading.Thread(target=_db_load_from_supabase, daemon=True).start()
-        return {"ok": False, "msg": "일봉 불러오는 중 — 1~2분 뒤 다시 (처음이면 /api/daily-bars/run?mode=full)",
-                "loading": st["loading"], "load_n": st["load_n"]}
-    key = (lookback, ma60_days, rise, sigma, band, need_break, st["last_day"], len(_db_store))
-    hit = _ms_cache.get(key)
-    if hit and time.time() - hit[0] < 600:
-        rows = hit[1]
-    else:
-        rows = []
-        for code, b in list(_db_store.items()):
-            try:
-                r = _master_eval(code, b, lookback, ma60_days, rise, sigma, band, bool(need_break))
-                if r:
-                    rows.append(r)
-            except Exception:
-                pass
-        _ms_cache[key] = (time.time(), rows)
-    keyf = {"gap": lambda r: abs(r["gap"]), "amount": lambda r: -r["amount_eok"], "up": lambda r: -r["up"],
+                need_break: int = 1, sort: str = "gap", limit: int = 200, fresh: int = 0):
+    """🦀 마스터 조건검색기 2 — 일봉은 PC(SQLite)에 있고 검색도 PC가 함, 서버는 결과만 (2026-12-02)
+    조건이 지난 결과와 같으면 저장된 결과 · 다르면 PC에 바로 검색 맡김 (PC 꺼져 있으면 기본값 결과)"""
+    p = {"lookback": lookback, "ma60_days": ma60_days, "rise": rise, "sigma": sigma, "band": band, "need_break": need_break}
+    k = _ms_key(p)
+    rec = _ms_pc.get(k)
+    note = ""
+    if not rec or fresh or time.time() - rec["at"] > 6 * 3600:
+        got = _ms_pc_ask(p)
+        if got:
+            rec = got
+        elif not rec:
+            rec = _ms_pc.get(_ms_key(MS_DEFAULT))
+            note = "PC가 꺼져 있어서 이 조건으론 못 찾았어요 — 사부님 기본값 결과를 보여줘요" if rec else ""
+    if not rec:
+        return {"ok": False, "msg": "아직 PC 검색 결과가 없어요 — 일봉 받기(/api/daily-bars/run) 후 또는 PC를 켜고 다시",
+                "pc_alive": time.time() - _bpc["alive_at"] < 60, **{x: _db_state.get(x) for x in ("running", "done", "total")}}
+    keyf = {"gap": lambda r: abs(r["gap"]), "amount": lambda r: -(r.get("amount_eok") or 0), "up": lambda r: -r["up"],
             "pct": lambda r: -r["pct"]}.get(sort, lambda r: abs(r["gap"]))
-    rows = sorted(rows, key=keyf)
-    return {"ok": True, "count": len(rows), "scanned": len(_db_store), "universe": len(_db_names), "last_day": st["last_day"],
-            "params": {"lookback": lookback, "ma60_days": ma60_days, "rise": rise, "sigma": sigma, "band": band, "need_break": need_break},
+    rows = sorted(rec["rows"], key=keyf)
+    return {"ok": True, "count": len(rows), "scanned": rec.get("scanned"), "universe": len(_db_names) or None,
+            "last_day": rec.get("last_day"), "params": rec.get("params") or p, "note": note, "pc_db": rec.get("stats"),
+            "found_at": datetime.fromtimestamp(rec["at"], KST).strftime("%m-%d %H:%M") if rec.get("at") else "",
             "rows": rows[:limit]}
 
 
@@ -18497,8 +18846,12 @@ def master_scan_why(code: str, lookback: int = 65, ma60_days: int = 5, rise: flo
     """한 종목이 왜 통과/탈락했는지 조건별로"""
     code = code.strip().upper()
     b = _db_store.get(code)
-    if not b:
-        return {"ok": False, "msg": "메모리에 없는 종목 (일봉 적재 전이거나 목록 밖)"}
+    if not b:  # PC에 있는 일봉 대신 한투 정규장 일봉으로 그 자리에서 판정 (결과는 거의 같음)
+        bars = _kis_daily_candles(code, (now_kst() - timedelta(days=470)).strftime("%Y-%m-%d"), now_kst().strftime("%Y-%m-%d"), "J")
+        if not bars:
+            return {"ok": False, "msg": "일봉 없음"}
+        arr = _np.array([(x["open"], x["high"], x["low"], x["close"], x["volume"], x.get("amount") or 0) for x in bars[-300:]], dtype=_np.float64)
+        b = {"d": [x["date"] for x in bars[-300:]], "o": arr[:, 0], "h": arr[:, 1], "l": arr[:, 2], "c": arr[:, 3], "v": arr[:, 4], "amt": arr[:, 5]}
     _, why = _master_eval(code, b, lookback, ma60_days, rise, sigma, band, True, explain=True)
     return {"ok": True, "code": code, "name": _db_names.get(code), "why": why}
 
