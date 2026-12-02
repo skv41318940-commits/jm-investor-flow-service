@@ -17283,10 +17283,14 @@ def pc_task_result(payload: dict):
         payload["받은종목"] = len(_min_store)
     _pc_task_results[kind] = {**payload, "got": time.time()}
     if kind == "daily_al":  # 🟢 키움 일봉 보관 — 통합(_AL) / KRX 정규장("") (2026-11-05)
-        store = _daily_store(payload.get("suffix", "_AL"))
-        for code, rows in (payload.get("data") or {}).items():
-            if rows:
-                store[code] = (time.time(), sorted(rows, key=lambda x: x["date"]))
+        if _db_on_kiwoom_result(payload.get("data") or {}, payload.get("suffix", "_AL")):
+            # 🦀 마스터 검색기용 대량 일봉 (2026-12-02) — 메모리 폭주 안 하게 일반 보관·결과 기록에서 빼기
+            _pc_task_results[kind] = {k: v for k, v in payload.items() if k != "data"} | {"got": time.time(), "master": True}
+        else:
+            store = _daily_store(payload.get("suffix", "_AL"))
+            for code, rows in (payload.get("data") or {}).items():
+                if rows:
+                    store[code] = (time.time(), sorted(rows, key=lambda x: x["date"]))
     if kind == "vp20" and payload.get("code"):
         _vp20[payload["code"]] = {"day": now_kst().strftime("%Y-%m-%d"), "rows": payload.get("rows", []), "asked": time.time()}
     if kind == "hold" and payload.get("code"):  # 📦 창구별 보유 잔량 (2026-11-22) — 중간 결과(partial)도 바로 저장
@@ -18130,6 +18134,12 @@ def weekly_review_endpoint(send: bool = False):
 import numpy as _np
 
 _DB_KEEP_DAYS = 430          # 저장 기간 (달력일) ≈ 290거래일
+# 🟢 2026-12-02 JM: 일봉 출처 = 키움 (사부님과 같은 출처) — "_AL" 통합(KRX+NXT, 사부님 차트 고정 기준) · "" KRX 정규장
+DB_SOURCE = os.getenv("DB_SOURCE", "kiwoom")          # kiwoom | kis
+DB_SUFFIX = os.getenv("DB_KIWOOM_SUFFIX", "_AL")
+DB_KIWOOM_CHUNK = 40                                  # PC 한 번에 40종목 (broker_pc._daily_al 최대)
+DB_KIWOOM_GAP = int(os.getenv("DB_KIWOOM_GAP", "160"))  # 40종목마다 160초 → 시간당 약 900회 (키움 시간당 조회 제한 여유, 추측)
+_db_pending: set = set()     # 마스터용으로 PC에 맡긴 종목 (결과가 오면 daily_bars에 저장)
 _db_store: dict = {}         # code → {"d": [...], "o","h","l","c","v","amt": np.array}
 _db_names: dict = {}         # code → name
 _db_state = {"loaded": False, "loading": False, "load_n": 0, "load_at": 0.0, "last_day": "",
@@ -18191,10 +18201,78 @@ def _db_fetch_one(code: str, start: str, end: str) -> list:
     return []
 
 
+def _db_on_kiwoom_result(data: dict, suffix: str) -> bool:
+    """/api/pc-task/result(daily_al)에서 부름 — 마스터용으로 맡긴 종목이면 daily_bars 저장 + 메모리. True면 일반 보관 생략"""
+    codes = [c for c in (data or {}) if c in _db_pending]
+    if not codes or suffix != DB_SUFFIX:
+        return False
+    since = (now_kst() - timedelta(days=_DB_KEEP_DAYS)).strftime("%Y-%m-%d")
+
+    def work():
+        for c in codes:
+            try:
+                bars = [x for x in sorted(data[c], key=lambda x: x["date"]) if x["date"] >= since]
+                if bars:
+                    _db_put(c, bars)
+                    _db_save_rows(c, bars)
+            except Exception as e:
+                _db_state["err"] = f"{c}: {str(e)[:120]}"
+                _db_state["fail"] += 1
+            _db_pending.discard(c)
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+def _db_job_kiwoom():
+    """🟢 키움(PC) 일봉 600봉 → 40종목씩 맡기고 160초 간격 (전 종목 약 3시간, 추측)"""
+    st = _db_state
+    uni = _db_universe()
+    st["total"] = len(uni)
+    codes = [c for c, _ in uni]
+    for i in range(0, len(codes), DB_KIWOOM_CHUNK):
+        chunk = codes[i:i + DB_KIWOOM_CHUNK]
+        t0 = time.time()
+        # PC가 꺼져 있으면 켜질 때까지 최대 30분 기다렸다가, 그래도 없으면 중단
+        while time.time() - _bpc["alive_at"] > 60:
+            if time.time() - t0 > 1800:
+                st["err"] = "PC 꺼짐 — 키움 일봉 중단 (켜지면 /api/daily-bars/run 다시)"
+                return
+            time.sleep(20)
+        _db_pending.update(chunk)
+        asked = time.time()
+        with _bpc_lock:
+            _bpc["tasks"].append({"kind": "daily_al", "codes": chunk, "suffix": DB_SUFFIX})
+        while time.time() - asked < 240:  # 결과 기다림 (40종목 ≈ 20~40초)
+            r = _pc_task_results.get("daily_al")
+            if r and r.get("got", 0) > asked and not (set(chunk) & _db_pending):
+                break
+            time.sleep(2)
+        miss = set(chunk) & _db_pending
+        st["fail"] += len(miss)
+        _db_pending.difference_update(miss)
+        st["done"] = min(len(codes), i + len(chunk))
+        wait = DB_KIWOOM_GAP - (time.time() - t0)
+        if wait > 0 and i + DB_KIWOOM_CHUNK < len(codes):
+            time.sleep(wait)
+
+
 def _db_job(mode: str = "update"):
-    """mode=full: 최근 430일 전부 · update: 최근 12일만 (매일 마감 후)"""
+    """mode=full: 최근 430일 전부 · update: 최근 12일만 (매일 마감 후) — 키움이면 둘 다 600봉 통째로"""
     st = _db_state
     if st["running"]:
+        return
+    if DB_SOURCE == "kiwoom":
+        st.update({"running": True, "job": f"kiwoom{DB_SUFFIX or '_KRX'}", "done": 0, "fail": 0, "started": time.time(), "err": ""})
+        try:
+            _db_job_kiwoom()
+            if _db_store:
+                st["last_day"] = max(v["d"][-1] for v in _db_store.values())
+            _ms_cache.clear()
+        except Exception as e:
+            st["err"] = str(e)[:200]
+        finally:
+            st.update({"running": False, "finished": time.time()})
+            print(f"[daily_bars] 키움 끝 — {st['done']}/{st['total']} · 실패 {st['fail']} · {st['err']}")
         return
     st.update({"running": True, "job": mode, "done": 0, "fail": 0, "started": time.time(), "err": ""})
     try:
@@ -18267,7 +18345,7 @@ def _daily_bars_auto():
         threading.Thread(target=_db_load_from_supabase, daemon=True).start()
         return
     now = now_kst()
-    if now.weekday() >= 5 or not ((20, 10) <= (now.hour, now.minute) <= (23, 30)) or _db_state["running"]:
+    if now.weekday() >= 5 or not ((20, 10) <= (now.hour, now.minute) <= (22, 0)) or _db_state["running"]:
         return
     day = now.strftime("%Y-%m-%d")
     if _brief_already_sent("job_daily_bars", day):
@@ -18281,13 +18359,16 @@ def _daily_bars_auto():
 def daily_bars_status():
     st = dict(_db_state)
     st["codes_in_memory"] = len(_db_store)
+    st["source"] = f"{DB_SOURCE}{DB_SUFFIX if DB_SOURCE == 'kiwoom' else ' J'}"
+    st["pending"] = len(_db_pending)
+    st["pc_alive"] = time.time() - _bpc["alive_at"] < 60
     st["elapsed_min"] = round((time.time() - st["started"]) / 60, 1) if st["running"] else None
     return st
 
 
 @app.get("/api/daily-bars/run")
 def daily_bars_run(mode: str = "full"):
-    """🦀 전 종목 일봉 받기 — mode=full(처음 1번, 약 15~25분) · update(최근 12일, 약 5분)"""
+    """🦀 전 종목 일봉 받기 — 키움(PC)이면 600봉 통째로 약 3시간 (40종목/160초) · 한투면 full 15~25분"""
     if _db_state["running"]:
         return {"ok": False, "msg": "이미 받는 중", **daily_bars_status()}
     threading.Thread(target=_db_job, args=("full" if mode == "full" else "update",), daemon=True).start()
@@ -18462,17 +18543,32 @@ def sepyeong(code: str, anchor: str = "", mkt: str = "J", days: int = 300):
 
 
 @app.get("/api/sepyeong/check")
-def sepyeong_check(upto: str = "2026-11-26"):
-    """✅ 사부님 화면(11/26) 값과 대조 — J(정규장)·UN(통합) 둘 다"""
+def sepyeong_check(upto: str = "2026-11-26", kiwoom: int = 1):
+    """✅ 사부님 화면(11/26) 값과 대조 — 한투 J(정규장)·UN(통합) + 키움 AL(통합)·KRX(정규장)"""
     cases = [("030530", "원익홀딩스", "2026-09-02", 28261), ("126340", "비나텍", "2026-09-03", 89644),
              ("003490", "대한항공", "2026-08-21", 29467), ("042510", "라온시큐어", "2026-08-25", 16152),
              ("267850", "아시아나IDT", "2026-10-15", 13257), ("005500", "삼진제약", "2026-08-21", 19189)]
     out = []
+    kmap = {}
+    if kiwoom:  # 키움은 6종목을 한 번에 맡김 (통합·정규장 각 1번)
+        for ksuf in ("_AL", ""):
+            try:
+                kmap[ksuf] = _kiwoom_daily_al([c for c, *_ in cases], wait=90, suffix=ksuf)
+            except Exception:
+                kmap[ksuf] = {}
     for code, nm, anc, target in cases:
         row = {"name": nm, "anchor": anc, "사부님": target}
-        for mkt in ("J", "UN"):
+        srcs = [("J", None), ("UN", None)] + ([("키움AL", "_AL"), ("키움KRX", "")] if kiwoom else [])
+        for mkt, ksuf in srcs:
             try:
-                bars = [x for x in _kis_daily_candles(code, anc, upto, mkt) if x["date"] <= upto]
+                if ksuf is None:
+                    bars = [x for x in _kis_daily_candles(code, anc, upto, mkt) if x["date"] <= upto]
+                else:
+                    kd = (kmap.get(ksuf) or {}).get(code) or []
+                    if not kd:
+                        row[mkt] = "PC 꺼짐/응답 없음"
+                        continue
+                    bars = [x for x in kd if anc <= x["date"] <= upto]
                 v = sum(x["volume"] for x in bars)
                 amt = sum((x.get("amount") or 0) for x in bars)
                 if v and amt:
