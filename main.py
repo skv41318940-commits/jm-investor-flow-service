@@ -18136,7 +18136,7 @@ import numpy as _np
 _DB_KEEP_DAYS = 430          # 저장 기간 (달력일) ≈ 290거래일
 # 🟢 2026-12-02 JM: 일봉 출처 = 키움 (사부님과 같은 출처) — "_AL" 통합(KRX+NXT, 사부님 차트 고정 기준) · "" KRX 정규장
 DB_SOURCE = os.getenv("DB_SOURCE", "kiwoom")          # kiwoom | kis
-DB_SUFFIX = os.getenv("DB_KIWOOM_SUFFIX", "_AL")
+DB_SUFFIX = os.getenv("DB_KIWOOM_SUFFIX", "")  # 12/02 검증: NXT 종목(비나텍·삼진제약)은 KRX 정규장이 사부님 값에 더 가까움 → "" 기본
 DB_KIWOOM_CHUNK = 40                                  # PC 한 번에 40종목 (broker_pc._daily_al 최대)
 DB_KIWOOM_GAP = int(os.getenv("DB_KIWOOM_GAP", "160"))  # 40종목마다 160초 → 시간당 약 900회 (키움 시간당 조회 제한 여유, 추측)
 _db_pending: set = set()     # 마스터용으로 PC에 맡긴 종목 (결과가 오면 daily_bars에 저장)
@@ -18582,6 +18582,48 @@ def sepyeong_check(upto: str = "2026-11-26", kiwoom: int = 1):
             time.sleep(0.15)
         out.append(row)
     return {"ok": True, "upto": upto, "rows": out}
+
+
+@app.get("/api/sepyeong/variants")
+def sepyeong_variants(src: str = "J"):
+    """🔬 세평선 계산법 후보를 전부 돌려서 사부님 값(11/26 화면)과 오차가 가장 작은 공식 찾기 (2026-12-02)
+    가격: 거래대금/거래량 · (고+저+종)/3 · 종가 · (고+저)/2 · (시+고+저+종)/4
+    시작: 기준봉 포함 / 다음 봉부터 · 끝: 11/25 · 11/26 · 11/27(그다음 날까지)"""
+    cases = [("030530", "원익홀딩스", "2026-09-02", 28261), ("126340", "비나텍", "2026-09-03", 89644),
+             ("003490", "대한항공", "2026-08-21", 29467), ("042510", "라온시큐어", "2026-08-25", 16152),
+             ("267850", "아시아나IDT", "2026-10-15", 13257), ("005500", "삼진제약", "2026-08-21", 19189)]
+    price = {"대금": None, "TP": lambda x: (x["high"] + x["low"] + x["close"]) / 3, "종가": lambda x: x["close"],
+             "HL2": lambda x: (x["high"] + x["low"]) / 2, "OHLC4": lambda x: (x["open"] + x["high"] + x["low"] + x["close"]) / 4}
+    data = {}
+    for code, nm, anc, t in cases:
+        try:
+            if src in ("AL", "KRX"):
+                data[code] = (_kiwoom_daily_al([code], wait=60, suffix="_AL" if src == "AL" else "").get(code) or [])
+            else:
+                data[code] = _kis_daily_candles(code, "2026-08-01", "2026-12-01", src)
+        except Exception:
+            data[code] = []
+        time.sleep(0.1)
+    res = []
+    for pk, pf in price.items():
+        for skip in (0, 1):
+            for upto in ("2026-11-25", "2026-11-26", "2026-11-27"):
+                errs, vals = [], {}
+                for code, nm, anc, t in cases:
+                    bars = [x for x in data.get(code) or [] if anc <= x["date"] <= upto][skip:]
+                    v = sum(x["volume"] for x in bars)
+                    if not v:
+                        continue
+                    num = sum((x.get("amount") or 0) if pf is None else pf(x) * x["volume"] for x in bars)
+                    s_ = num / v
+                    vals[nm] = round(s_, 1)
+                    errs.append(abs(s_ / t - 1) * 100)
+                if errs:
+                    res.append({"가격": pk, "시작": "다음봉" if skip else "기준봉", "끝": upto,
+                                "평균오차%": round(sum(errs) / len(errs), 3), "최대오차%": round(max(errs), 3), "값": vals})
+    res.sort(key=lambda r: r["평균오차%"])
+    return {"ok": True, "src": src, "사부님": {nm: t for _, nm, _, t in cases}, "top": res[:8],
+            "bars": {nm: len(data.get(c) or []) for c, nm, *_ in cases}}
 
 
 @app.get("/api/ping")
