@@ -18914,6 +18914,93 @@ def sepyeong(code: str, anchor: str = "", mkt: str = "J", days: int = 300):
         return {"ok": False, "error": str(e)[:200]}
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# 👑 마스터 관심종목 (뉴기준 이격·구간) — 사부님 OPEN BOOK '마스터 관종' 복제 (2026-12-03 JM)
+#   종목마다 시작일(뉴기준봉)을 정해 두면 → 시작일부터 세평선(중심) · σ · 이격도 · 구간(지지·저항)을 매번 계산
+#   일봉 = 키움 KRX 정규장(PC) 먼저 (사부님 값과 원 단위 일치) · PC 꺼져 있으면 한투 정규장
+# ══════════════════════════════════════════════════════════════════════════
+def _mw_zone(gap: float, z: float) -> str:
+    if abs(gap) <= 5:
+        return "±5%"
+    if z > 2:
+        return "2구간 이상"
+    if z > 1:
+        return "2구간"
+    if z > 0:
+        return "1구간"
+    if z < -2:
+        return "-2구간 이상"
+    if z < -1:
+        return "-2구간"
+    return "-1구간"
+
+
+def _mw_calc(bars: list, start: str) -> dict | None:
+    b = [x for x in bars if x["date"] >= start and x.get("volume")]
+    if not b:
+        return None
+    cv = ca = cp2 = 0.0
+    for x in b:
+        tp = (x["high"] + x["low"] + x["close"]) / 3
+        cv += x["volume"]; ca += tp * x["volume"]; cp2 += x["volume"] * tp * tp
+    sep = ca / cv
+    sd = max(cp2 / cv - sep * sep, 0) ** 0.5
+    last = bars[-1]
+    prev = bars[-2]["close"] if len(bars) >= 2 else last["close"]
+    gap = (last["close"] / sep - 1) * 100 if sep else 0
+    z = (last["close"] - sep) / sd if sd else 0
+    return {"price": last["close"], "pct": round((last["close"] / prev - 1) * 100, 2) if prev else 0, "last_date": last["date"],
+            "sep": round(sep), "sd": round(sd, 1), "gap": round(gap, 2), "z": round(z, 2), "zone": _mw_zone(gap, z),
+            "u1": round(sep + sd), "u2": round(sep + 2 * sd), "u3": round(sep + 3 * sd), "d1": round(sep - sd), "d2": round(sep - 2 * sd), "d3": round(sep - 3 * sd)}
+
+
+@app.get("/api/master-watch")
+def master_watch_list():
+    try:
+        rows = supabase.table("master_watch").select("code,name,start_date").execute().data or []
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    codes = [r["code"] for r in rows]
+    kd = {}
+    for i in range(0, len(codes), 40):
+        try:
+            kd.update(_kiwoom_daily_al(codes[i:i + 40], wait=40, suffix=""))
+        except Exception:
+            pass
+    out = []
+    for r in rows:
+        st = str(r["start_date"])[:10]
+        bars, src = kd.get(r["code"]) or [], "키움"
+        if not bars or bars[0]["date"] > st:
+            try:
+                bars = _regular_daily(r["code"], (datetime.strptime(st, "%Y-%m-%d") - timedelta(days=5)).strftime("%Y-%m-%d"),
+                                      now_kst().strftime("%Y-%m-%d")).get("candles") or []
+                src = "한투"
+            except Exception:
+                bars = []
+        c = _mw_calc(bars, st) if bars else None
+        out.append({"code": r["code"], "name": r.get("name") or r["code"], "start": st, "src": src, **(c or {"error": "일봉 없음"})})
+    out.sort(key=lambda x: -(x.get("gap") or -999))
+    return {"ok": True, "rows": out, "pc_alive": time.time() - _bpc["alive_at"] < 60}
+
+
+@app.post("/api/master-watch")
+def master_watch_add(payload: dict):
+    code = str(payload.get("code") or "").strip().upper()
+    start = str(payload.get("start") or "")[:10]
+    if not re.match(r"^[0-9A-Z]{6}$", code) or not re.match(r"^\d{4}-\d{2}-\d{2}$", start):
+        return {"ok": False, "error": "종목코드·시작일 확인"}
+    supabase.table("master_watch").upsert({"code": code, "name": str(payload.get("name") or code)[:40], "start_date": start}).execute()
+    return {"ok": True}
+
+
+@app.post("/api/master-watch/del")
+def master_watch_del(payload: dict):
+    code = str(payload.get("code") or "").strip().upper()
+    supabase.table("master_watch").delete().eq("code", code).execute()
+    return {"ok": True}
+
+
 @app.get("/api/sepyeong/check")
 def sepyeong_check(upto: str = "2026-11-26", kiwoom: int = 1):
     """✅ 사부님 화면(11/26) 값과 대조 — 한투 J(정규장)·UN(통합) + 키움 AL(통합)·KRX(정규장)"""
