@@ -18552,6 +18552,7 @@ def _db_job(mode: str = "update"):
         try:
             _db_job_kiwoom()
             _ms_pc_ask(MS_DEFAULT, wait=180)  # 다 받으면 PC가 사부님 기본값으로 검색 → 결과 저장
+            _ms_pc_ask(MS_DEFAULT1, wait=180)  # 🟣 조건 1도
             if _db_store:
                 st["last_day"] = max(v["d"][-1] for v in _db_store.values())
             _ms_cache.clear()
@@ -18746,11 +18747,16 @@ def _master_eval(code: str, b: dict, lookback: int = 65, ma60_days: int = 5, ris
 
 
 _ms_cache: dict = {}
-MS_DEFAULT = {"lookback": 65, "ma60_days": 5, "rise": 30, "sigma": 2.0, "band": 5, "need_break": 1}
+MS_DEFAULT = {"mode": 2, "lookback": 65, "ma60_days": 5, "rise": 30, "sigma": 2.0, "band": 5, "need_break": 1}
+# 🟣 조건 1 (2026-12-03 JM): 역배열 20이평 턴어라운드 + 기준봉 강세(500억↑·고가 +15%↑, 최근 22봉)
+MS_DEFAULT1 = {"mode": 1, "ma20_days": 2, "kijun_bars": 22, "kijun_eok": 500, "kijun_jump": 15, "anchor": "last", "band1": 99}
 _ms_pc: dict = {}   # 조건 키 → {"at", "rows", "scanned", "last_day", "params", "stats"}
 
 
 def _ms_key(p: dict) -> str:
+    if int((p or {}).get("mode", 2)) == 1:
+        q = {**MS_DEFAULT1, **(p or {})}
+        return f"1|{int(q['ma20_days'])}|{int(q['kijun_bars'])}|{float(q['kijun_eok'])}|{float(q['kijun_jump'])}|{q['anchor']}|{float(q['band1'])}"
     q = {**MS_DEFAULT, **(p or {})}
     return f"{int(q['lookback'])}|{int(q['ma60_days'])}|{float(q['rise'])}|{float(q['sigma'])}|{float(q['band'])}|{int(q['need_break'])}"
 
@@ -18768,7 +18774,7 @@ def _ms_pc_on_result(payload: dict):
     for r in payload.get("rows") or []:
         r = dict(r)
         r["name"] = _db_names.get(r["code"], r["code"])
-        r["amount_eok"] = round((r.get("close") or 0) * (r.get("vol") or 0) / 1e8, 1)  # 근사 거래대금 (종가×거래량)
+        r["amount_eok"] = round((r.get("amt") or (r.get("close") or 0) * (r.get("vol") or 0)) / 1e8, 1)  # 거래대금 (키움 · 없으면 종가×거래량)
         rows.append(r)
     k = _ms_key(payload.get("params") or {})
     rec = {"at": time.time(), "rows": rows, "scanned": payload.get("scanned"), "last_day": payload.get("last_day"),
@@ -18778,21 +18784,23 @@ def _ms_pc_on_result(payload: dict):
         _db_state["pc_db"] = payload["stats"]
     if payload.get("last_day"):
         _db_state["last_day"] = payload["last_day"]
-    if k == _ms_key(MS_DEFAULT):
+    if k in (_ms_key(MS_DEFAULT), _ms_key(MS_DEFAULT1)):
         try:
-            supabase.table("brief_cache").upsert({"key": "master_scan", "data": rec, "updated_at": now_kst().isoformat()}).execute()
+            supabase.table("brief_cache").upsert({"key": "master_scan" if k == _ms_key(MS_DEFAULT) else "master_scan1", "data": rec,
+                                                  "updated_at": now_kst().isoformat()}).execute()
         except Exception:
             pass
 
 
 def _ms_pc_restore():
     try:
-        r = supabase.table("brief_cache").select("data").eq("key", "master_scan").limit(1).execute().data
-        if r and r[0].get("data"):
-            d = r[0]["data"]
-            _ms_pc[_ms_key(d.get("params") or {})] = d
-            _db_state["last_day"] = d.get("last_day") or ""
-            _db_state["pc_db"] = d.get("stats")
+        for key_ in ("master_scan", "master_scan1"):
+            r = supabase.table("brief_cache").select("data").eq("key", key_).limit(1).execute().data
+            if r and r[0].get("data"):
+                d = r[0]["data"]
+                _ms_pc[_ms_key(d.get("params") or ({"mode": 1} if key_ == "master_scan1" else {}))] = d
+                _db_state["last_day"] = d.get("last_day") or _db_state.get("last_day") or ""
+                _db_state["pc_db"] = d.get("stats") or _db_state.get("pc_db")
     except Exception as e:
         print(f"[master] 지난 결과 불러오기 실패: {e}")
 
@@ -18804,7 +18812,7 @@ def _ms_pc_ask(p: dict, wait: int = 45):
     k = _ms_key(p)
     asked = time.time()
     with _bpc_lock:
-        _bpc["tasks"].append({"kind": "master_scan", "params": {**MS_DEFAULT, **p}})
+        _bpc["tasks"].append({"kind": "master_scan", "params": {**(MS_DEFAULT1 if int(p.get("mode", 2)) == 1 else MS_DEFAULT), **p}})
     while time.time() - asked < wait:
         rec = _ms_pc.get(k)
         if rec and rec["at"] > asked:
@@ -18815,10 +18823,18 @@ def _ms_pc_ask(p: dict, wait: int = 45):
 
 @app.get("/api/master-scan")
 def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 5,
-                need_break: int = 1, sort: str = "gap", limit: int = 200, fresh: int = 0):
+                need_break: int = 1, sort: str = "gap", limit: int = 200, fresh: int = 0, mode: int = 2,
+                ma20_days: int = 2, kijun_bars: int = 22, kijun_eok: float = 500, kijun_jump: float = 15, anchor: str = "last",
+                band1: float = 99, zone: str = ""):
     """🦀 마스터 조건검색기 2 — 일봉은 PC(SQLite)에 있고 검색도 PC가 함, 서버는 결과만 (2026-12-02)
     조건이 지난 결과와 같으면 저장된 결과 · 다르면 PC에 바로 검색 맡김 (PC 꺼져 있으면 기본값 결과)"""
-    p = {"lookback": lookback, "ma60_days": ma60_days, "rise": rise, "sigma": sigma, "band": band, "need_break": need_break}
+    if mode == 1:
+        p = {"mode": 1, "ma20_days": ma20_days, "kijun_bars": kijun_bars, "kijun_eok": kijun_eok, "kijun_jump": kijun_jump,
+             "anchor": anchor if anchor in ("last", "first", "max") else "last", "band1": band1}
+        dflt = MS_DEFAULT1
+    else:
+        p = {"mode": 2, "lookback": lookback, "ma60_days": ma60_days, "rise": rise, "sigma": sigma, "band": band, "need_break": need_break}
+        dflt = MS_DEFAULT
     k = _ms_key(p)
     rec = _ms_pc.get(k)
     note = ""
@@ -18827,14 +18843,16 @@ def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma:
         if got:
             rec = got
         elif not rec:
-            rec = _ms_pc.get(_ms_key(MS_DEFAULT))
+            rec = _ms_pc.get(_ms_key(dflt))
             note = "PC가 꺼져 있어서 이 조건으론 못 찾았어요 — 사부님 기본값 결과를 보여줘요" if rec else ""
     if not rec:
         return {"ok": False, "msg": "아직 PC 검색 결과가 없어요 — 일봉 받기(/api/daily-bars/run) 후 또는 PC를 켜고 다시",
                 "pc_alive": time.time() - _bpc["alive_at"] < 60, **{x: _db_state.get(x) for x in ("running", "done", "total")}}
-    keyf = {"gap": lambda r: abs(r["gap"]), "amount": lambda r: -(r.get("amount_eok") or 0), "up": lambda r: -r["up"],
+    keyf = {"gap": lambda r: abs(r["gap"]), "amount": lambda r: -(r.get("amount_eok") or 0), "up": lambda r: -(r.get("up") or r.get("kijun_max_eok") or 0),
             "pct": lambda r: -r["pct"]}.get(sort, lambda r: abs(r["gap"]))
     rows = sorted(rec["rows"], key=keyf)
+    if zone:  # 이격 구간 거르기 (±5% · 1구간 · 2구간 · 2구간 이상 · -1구간 …)
+        rows = [r for r in rows if r.get("zone") == zone]
     return {"ok": True, "count": len(rows), "scanned": rec.get("scanned"), "universe": len(_db_names) or None,
             "last_day": rec.get("last_day"), "params": rec.get("params") or p, "note": note, "pc_db": rec.get("stats"),
             "found_at": datetime.fromtimestamp(rec["at"], KST).strftime("%m-%d %H:%M") if rec.get("at") else "",
