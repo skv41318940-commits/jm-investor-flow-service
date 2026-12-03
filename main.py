@@ -18885,7 +18885,16 @@ def sepyeong(code: str, anchor: str = "", mkt: str = "J", days: int = 300):
         if mkt == "J" and code in _db_store and not anchor:
             b = _db_store[code]
         else:
-            bars = _kis_daily_candles(code, start, end, mkt)
+            bars = []
+            if mkt == "J" and _pc_alive():  # 🟢 2026-12-04: 키움 기본 일봉 먼저 (사부님 값과 일치)
+                try:
+                    kb = _kiwoom_daily_al([code], wait=8, suffix="").get(code) or []
+                    if kb and kb[0]["date"] <= (anchor[:10] if anchor else start):
+                        bars = [x for x in kb if x["date"] >= start]
+                except Exception:
+                    bars = []
+            if not bars:
+                bars = _kis_daily_candles(code, start, end, mkt)
             if not bars:
                 return {"ok": False, "msg": f"한투 {mkt} 일봉 없음"}
             arr = _np.array([(x["open"], x["high"], x["low"], x["close"], x["volume"], x.get("amount") or 0) for x in bars], dtype=_np.float64)
@@ -19257,7 +19266,7 @@ def data_source_status():
             "label": "🟢 키움" if _pc_alive() else "⚪ 한투", "pc_seen_sec": round(time.time() - _bpc.get("alive_at", 0))}
 
 
-_OHLCV_CHART_USE_KIWOOM = False  # 차트 일봉에 키움 opt10081 덮어쓰기 (2026-11-22 끔 — HTS와 캔들이 달라서)
+_OHLCV_CHART_USE_KIWOOM = True  # 차트 일봉 = 키움 opt10081 (2026-12-04 JM "다 키움으로" — 사부님 이격도 중심선 22/23 일치 · 한투 정규장 6/23 · 한투 통합 11/23)
 
 
 @app.get("/api/stock-ohlcv")
@@ -19284,14 +19293,12 @@ def stock_ohlcv_endpoint(code: str, start: str, end: str, mode: str = "krx", wai
         base["mode"] = mode
         base["source"] = base.get("source") or ("KRX" if base.get("ok") else "한투")
         return base
-    store = _kk_daily if mode == "krx" else _kw_daily
+    # 🟢 2026-12-04: 정규장·통합 모두 키움 기본 일봉(종목코드 그대로) — 사부님 OPEN BOOK(키움 연동)과 같은 데이터
+    store = _kk_daily
     hit = store.get(code)
     if _pc_alive() and (not hit or time.time() - hit[0] > _kw_daily_fresh_sec()):
-        if wait:
-            _kiwoom_daily_al([code], wait=40, krx_only=(mode == "krx"))
-            hit = store.get(code)
-        else:
-            _kiwoom_daily_ask(code, mode)
+        _kiwoom_daily_al([code], wait=40 if wait else 8, suffix="")  # PC가 1초마다 확인 → 보통 1~3초
+        hit = store.get(code)
     src = base.get("source") or ("KRX" if base.get("ok") else "")
     if hit and hit[1]:
         merged = {c["date"]: c for c in (base.get("candles") or [])}
