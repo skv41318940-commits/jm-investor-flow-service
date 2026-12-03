@@ -18689,7 +18689,7 @@ def _sep_series(b: dict, a: int):
 
 
 def _master_eval(code: str, b: dict, lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0,
-                 band: float = 5, need_break: bool = True, explain: bool = False):
+                 band: float = 99, need_break: bool = True, explain: bool = False):
     c, h, l = b["c"], b["h"], b["l"]
     n = len(c)
     why = {}
@@ -18747,7 +18747,7 @@ def _master_eval(code: str, b: dict, lookback: int = 65, ma60_days: int = 5, ris
 
 
 _ms_cache: dict = {}
-MS_DEFAULT = {"mode": 2, "lookback": 65, "ma60_days": 5, "rise": 30, "sigma": 2.0, "band": 5, "need_break": 1}
+MS_DEFAULT = {"mode": 2, "lookback": 65, "ma60_days": 5, "rise": 30, "sigma": 2.0, "band": 99, "need_break": 1}
 # 🟣 조건 1 (2026-12-03 JM): 역배열 20이평 턴어라운드 + 기준봉 강세(500억↑·고가 +15%↑, 최근 22봉)
 MS_DEFAULT1 = {"mode": 1, "ma20_days": 2, "kijun_bars": 22, "kijun_eok": 500, "kijun_jump": 15, "anchor": "last", "band1": 99}
 _ms_pc: dict = {}   # 조건 키 → {"at", "rows", "scanned", "last_day", "params", "stats"}
@@ -18822,7 +18822,7 @@ def _ms_pc_ask(p: dict, wait: int = 45):
 
 
 @app.get("/api/master-scan")
-def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 5,
+def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 99,
                 need_break: int = 1, sort: str = "gap", limit: int = 200, fresh: int = 0, mode: int = 2,
                 ma20_days: int = 2, kijun_bars: int = 22, kijun_eok: float = 500, kijun_jump: float = 15, anchor: str = "last",
                 band1: float = 99, zone: str = ""):
@@ -18860,7 +18860,7 @@ def master_scan(lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma:
 
 
 @app.get("/api/master-scan/why")
-def master_scan_why(code: str, lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 5):
+def master_scan_why(code: str, lookback: int = 65, ma60_days: int = 5, rise: float = 30, sigma: float = 2.0, band: float = 99):
     """한 종목이 왜 통과/탈락했는지 조건별로"""
     code = code.strip().upper()
     b = _db_store.get(code)
@@ -18954,6 +18954,30 @@ def _mw_calc(bars: list, start: str) -> dict | None:
             "u1": round(sep + sd), "u2": round(sep + 2 * sd), "u3": round(sep + 3 * sd), "d1": round(sep - sd), "d2": round(sep - 2 * sd), "d3": round(sep - 3 * sd)}
 
 
+def _mw_extra(bars: list) -> dict:
+    """👑 관종 추가 정보 (2026-12-04 강의2·4): 🔻 하락기준봉 저항(최고점부터 세평) · 🔴 빨간선(BOLL 300,2 상단) 위/아래 · 최근 5봉 곰발·꽃게·역배정초"""
+    out = {}
+    n = len(bars)
+    C = [x["close"] for x in bars]
+    try:
+        s0, e0 = max(0, n - 250), max(1, n - 20)
+        P = max(range(s0, e0), key=lambda i: bars[i]["high"])
+        cv = ca = 0.0
+        for x in bars[P:]:
+            cv += x["volume"] or 0; ca += (x["high"] + x["low"] + x["close"]) / 3 * (x["volume"] or 0)
+        if cv:
+            dn = ca / cv
+            out.update({"dn": round(dn), "dn_gap": round((C[-1] / dn - 1) * 100, 2), "dn_peak": bars[P]["date"]})
+    except Exception:
+        pass
+    if n >= 300:
+        w = C[-300:]
+        m = sum(w) / 300
+        red = m + 2 * (sum((v - m) ** 2 for v in w) / 300) ** 0.5
+        out.update({"red": round(red), "red_gap": round((C[-1] / red - 1) * 100, 2)})
+    return out
+
+
 @app.get("/api/master-watch")
 def master_watch_list():
     try:
@@ -18971,17 +18995,43 @@ def master_watch_list():
     for r in rows:
         st = str(r["start_date"])[:10]
         bars, src = kd.get(r["code"]) or [], "키움"
-        if not bars or bars[0]["date"] > st:
+        if not bars or bars[0]["date"] > st or len(bars) < 300:
             try:
-                bars = _regular_daily(r["code"], (datetime.strptime(st, "%Y-%m-%d") - timedelta(days=5)).strftime("%Y-%m-%d"),
-                                      now_kst().strftime("%Y-%m-%d")).get("candles") or []
-                src = "한투"
+                kb = _regular_daily(r["code"], min(st, (now_kst() - timedelta(days=500)).strftime("%Y-%m-%d")),
+                                    now_kst().strftime("%Y-%m-%d")).get("candles") or []
+                if len(kb) > len(bars):
+                    bars, src = kb, "한투"
             except Exception:
-                bars = []
+                pass
         c = _mw_calc(bars, st) if bars else None
-        out.append({"code": r["code"], "name": r.get("name") or r["code"], "start": st, "src": src, **(c or {"error": "일봉 없음"})})
+        row = {"code": r["code"], "name": r.get("name") or r["code"], "start": st, "src": src, **(c or {"error": "일봉 없음"})}
+        if c:
+            row.update(_mw_extra(bars))
+        out.append(row)
+    # 🐻 곰발 · 🦀 꽃게 · ▲ 역배정초 — 최근 5거래일 안에 뜬 신호 (일봉 신호 캐시 사용)
+    for row in out:
+        try:
+            sg = _jm_signal_series(row["code"])
+            if sg.get("ok"):
+                lastd = sg.get("last") or ""
+                row["sig"] = {k_: next((d for d in reversed(sg.get(k_) or []) if d >= _nth_prev_day(lastd, 4)), "") for k_ in ("g", "k", "y")}
+        except Exception:
+            pass
     out.sort(key=lambda x: -(x.get("gap") or -999))
     return {"ok": True, "rows": out, "pc_alive": time.time() - _bpc["alive_at"] < 60}
+
+
+def _nth_prev_day(day: str, k: int) -> str:
+    """평일 기준 k일 전 날짜 (대충 — 공휴일은 무시)"""
+    try:
+        d = datetime.strptime(day[:10], "%Y-%m-%d")
+        while k > 0:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                k -= 1
+        return d.strftime("%Y-%m-%d")
+    except Exception:
+        return day
 
 
 @app.post("/api/master-watch")
