@@ -14789,6 +14789,46 @@ def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = Tr
     return g_dates, k_dates, gi_dates, y_dates
 
 
+_kw_batch = {"codes": set(), "asked": {}}
+_kw_batch_lock = threading.Lock()
+
+
+def _kw_batch_loop():
+    """신호 계산 중에 모인 종목을 3초마다 40개씩 묶어서 PC(키움)에 한 번에 맡김 (종목마다 따로 맡기면 PC 할 일이 밀림)"""
+    while True:
+        time.sleep(3)
+        try:
+            with _kw_batch_lock:
+                codes = list(_kw_batch["codes"])[:40]
+                for c in codes:
+                    _kw_batch["codes"].discard(c)
+            if codes and _pc_alive():
+                with _bpc_lock:
+                    _bpc["tasks"].append({"kind": "daily_al", "codes": codes, "suffix": ""})
+        except Exception as e:
+            print(f"[kw_batch] {e}")
+
+
+threading.Thread(target=_kw_batch_loop, daemon=True).start()
+
+
+def _kiwoom_overlay(code: str, b: list) -> tuple:
+    """🟢 2026-12-04 JM "신호도 키움으로": 한투 일봉(오래된 구간용) 위에 키움 기본 일봉(최근 약 600봉)을 덮어씀
+    기다리지 않음 — 메모리에 없으면 PC에 맡기고 (False 반환 → 부른 쪽이 잠깐만 기억해서 다음에 키움으로 다시 계산)"""
+    hit = _kk_daily.get(code)
+    if _pc_alive() and (not hit or time.time() - hit[0] > _kw_daily_fresh_sec()):
+        with _kw_batch_lock:
+            if time.time() - _kw_batch["asked"].get(code, 0) > 120:
+                _kw_batch["asked"][code] = time.time()
+                _kw_batch["codes"].add(code)
+    if not hit or not hit[1]:
+        return b, False
+    m = {x["date"]: x for x in b}
+    for x in hit[1]:
+        m[x["date"]] = {**m.get(x["date"], {}), **x}
+    return [m[k] for k in sorted(m)], True
+
+
 def _jm_signal_series(code: str) -> dict:
     """일봉 전체에서 🐻 곰발 · ▲ 역배정초가 뜬 날짜들 (차트 표시 + 검색기 '오늘 신호'에 같이 씀)"""
     c = _sig_series_cache.get(code)
@@ -14804,6 +14844,9 @@ def _jm_signal_series(code: str) -> dict:
     base = _regular_daily(code, start, end)
     b = base.get("candles") or []
     sig_src = base.get("source") or "한투"
+    b, kw_ok = _kiwoom_overlay(code, b)  # 🟢 키움 일봉 우선 (2026-12-04)
+    if kw_ok:
+        sig_src = "키움(최근)+" + sig_src
     n = len(b)
     C = [x["close"] for x in b]; H = [x["high"] for x in b]
     O = [x["open"] for x in b]
@@ -14833,8 +14876,8 @@ def _jm_signal_series(code: str) -> dict:
            "today": {"g": bool(g_dates and g_dates[-1] == last), "k": bool(k_dates and k_dates[-1] == last),
                      "gi": False, "y": bool(y_dates and y_dates[-1] == last)},
            "last": last, "source": sig_src}
-    # 한투 J가 실패해서 통합 섞인 데이터로 계산했으면 1분만 기억 (다음에 다시 한투 J로)
-    _sig_series_cache[code] = (time.time() - (ttl - 60 if "통합" in sig_src else 0), res)
+    # 키움 일봉이 아직 안 왔으면(PC에 맡겨둠) 1분만 기억 → 다음에 키움으로 다시 계산
+    _sig_series_cache[code] = (time.time() - (ttl - 60 if (not kw_ok and _pc_alive()) else 0), res)
     return res
 
 
@@ -14856,6 +14899,7 @@ def _msig_daily_base(code: str):
     end = now_kst().strftime("%Y-%m-%d")
     start = (now_kst() - timedelta(days=560)).strftime("%Y-%m-%d")
     b = _regular_daily(code, start, end).get("candles") or []
+    b, _kw = _kiwoom_overlay(code, b)  # 🟢 키움 일봉 우선 (2026-12-04)
     A = [(x.get("amount") or 0) or x["close"] * x["volume"] for x in b]
     try:
         un = {x["date"]: x.get("amount") or 0 for x in _kis_daily_candles(code, start, end, "UN")}
