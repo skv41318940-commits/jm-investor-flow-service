@@ -14829,19 +14829,58 @@ def _kiwoom_overlay(code: str, b: list) -> tuple:
     return [m[k] for k in sorted(m)], True
 
 
-def _jm_signal_series(code: str) -> dict:
+def _kw_sig_bars(code: str, start: str, wait: bool):
+    """🟢 2026-12-04 JM "다 키움으로": 신호용 일봉 = 키움 정규장("") + 거래대금은 키움 통합(_AL)
+    둘 다 start(4년 전)부터 있으면 (b, A) · 아니면 None → 예전처럼 한투"""
+    if not (_OHLCV_CHART_USE_KIWOOM and _pc_alive()):
+        return None
+    if wait:
+        import concurrent.futures as _cf
+        def ask(sfx):
+            h = _daily_store(sfx).get(code)
+            pg = 1 if (h and (len(h[1]) >= 900 or _kw_full.get((sfx, code)))) else 2
+            _kiwoom_daily_al([code], 8, False, sfx, pages=pg, prio=True, fresh=_kw_daily_fresh_sec())
+        with _cf.ThreadPoolExecutor(max_workers=2) as ex:
+            list(ex.map(ask, ["", "_AL"]))
+    if not (_kw_covers(code, "", start) and _kw_covers(code, "_AL", start)):
+        return None
+    b = [x for x in _kk_daily[code][1] if x["date"] >= start]
+    al = {x["date"]: x.get("amount") or 0 for x in _kw_daily[code][1]}
+    A = [max(al.get(x["date"], 0), (x.get("amount") or 0) or x["close"] * x["volume"]) for x in b]
+    return b, A
+
+
+def _jm_signal_series(code: str, kw_wait: bool = False) -> dict:
     """일봉 전체에서 🐻 곰발 · ▲ 역배정초가 뜬 날짜들 (차트 표시 + 검색기 '오늘 신호'에 같이 씀)"""
     c = _sig_series_cache.get(code)
     ttl = 600 if 9 <= now_kst().hour < 16 else 6 * 3600
     if c and time.time() - c[0] < ttl:
         return c[1]
     end = now_kst().strftime("%Y-%m-%d")
+    start0 = (now_kst() - timedelta(days=1460)).strftime("%Y-%m-%d")
+    kw = _kw_sig_bars(code, start0, kw_wait)
+    if kw:
+        b, A = kw
+        C = [x["close"] for x in b]; H = [x["high"] for x in b]; O = [x["open"] for x in b]
+        _y2: list = []
+        g_dates, k_dates, gi_dates, y_dates = _sig_compute(b, C, H, O, A, tests=_y2, yeok_v=6, y2_a1=False)
+        last = b[-1]["date"] if b else ""
+        res = {"ok": True, "code": code, "bars": len(b), "g": g_dates, "k": k_dates, "gi": gi_dates, "y": y_dates, "y2": _y2[0] if _y2 else [],
+               "today": {"g": bool(g_dates and g_dates[-1] == last), "k": bool(k_dates and k_dates[-1] == last),
+                         "gi": False, "y": bool(y_dates and y_dates[-1] == last)},
+               "last": last, "source": "키움"}
+        _sig_series_cache[code] = (time.time(), res)
+        return res
     # ▲ 역배정초는 볼린저 300이라 신호 날짜보다 300봉(약 15개월) 앞 데이터가 필요 → 약 4년치 받기
     #    (예전 760일이면 2025년 12월은 300봉이 안 돼서 계산 자체가 안 됐음 — 한미반도체 12월 미표시 원인, 2026-11-02)
     start = (now_kst() - timedelta(days=1460)).strftime("%Y-%m-%d")
     # 🕘 2026-11-22: 신호는 HTS 정규장 차트 기준 → 한투 J(KRX 정규장) 일봉
     #    키움 opt10081 · pykrx는 NXT가 섞인 통합 종가(예: 인제니아 11/9 18,890 ≠ 정규장 20,000)라 안 씀
-    base = _regular_daily(code, start, end)
+    import concurrent.futures as _cf
+    _ex = _cf.ThreadPoolExecutor(max_workers=1)
+    fut_un = _ex.submit(_kis_daily_cached, code, start, end, "UN")  # ⚡ 통합 거래대금은 동시에 (2026-12-04)
+    _ex.shutdown(wait=False)
+    base = _regular_daily(code, start, end, cache=True)
     b = base.get("candles") or []
     sig_src = base.get("source") or "한투"
     b, kw_ok = _kiwoom_overlay(code, b)  # 🟢 키움 일봉 우선 (2026-12-04)
@@ -14855,9 +14894,13 @@ def _jm_signal_series(code: str) -> dict:
     #    GST 9/18: 정규장 5일 평균 37억 → 역배정초 탈락 / 통합 67억 → HTS처럼 통과
     try:
         un = {}
-        for attempt in range(3):
+        try:
+            un = {x["date"]: x.get("amount") or 0 for x in fut_un.result(timeout=40)}
+        except Exception as e:
+            print(f"[jm_signal] {code} 통합 거래대금(동시) 실패: {e}")
+        for attempt in range(3 if not un else 0):
             try:
-                un = {x["date"]: x.get("amount") or 0 for x in _kis_daily_candles(code, start, end, "UN")}
+                un = {x["date"]: x.get("amount") or 0 for x in _kis_daily_cached(code, start, end, "UN")}
             except Exception as e:
                 print(f"[jm_signal] {code} 통합 거래대금 실패({attempt + 1}): {e}")
             if un:
@@ -16457,7 +16500,7 @@ def jm_signals(code: str):
     """🐻 곰발 · ▲ 역배정초 날짜 목록 (차트에 점 찍기용)"""
     try:
         code = (code or "").strip().upper()
-        res = dict(_jm_signal_series(code))
+        res = dict(_jm_signal_series(code, kw_wait=True))  # 화면에서 연 종목 = 키움 일봉 기다림
         # 🟢 HTS 확정 날짜 (PC 조건검색 저장분) — 차트에서 진한 점, 한투 계산만 있는 날은 연한 점
         h = _hts_sig_map()
         mine = h["map"].get(code) or {"g": set(), "k": set(), "y": set()}
@@ -17582,24 +17625,59 @@ def _daily_store(suffix: str) -> dict:
     return _kk_daily if suffix == "" else (_nx_daily if suffix == "_NX" else _kw_daily)
 
 
-def _kiwoom_daily_al(codes: list, wait: int = 90, krx_only: bool = False, suffix: str = None) -> dict:
+_kw_full: dict = {}      # (suffix, code) → True = 상장일까지 다 받음 (더 옛날 봉 없음)
+_kw_inflight: dict = {}  # (suffix, code, pages) → 맡긴 시각 (같은 걸 두 번 안 맡기게)
+
+
+def _kw_covers(code: str, suffix: str, start: str) -> bool:
+    """키움 일봉만으로 start부터 다 있나"""
+    hit = _daily_store(suffix).get(code)
+    if not hit or not hit[1]:
+        return False
+    return hit[1][0]["date"] <= start or bool(_kw_full.get((suffix, code)))
+
+
+def _kiwoom_daily_al(codes: list, wait: int = 90, krx_only: bool = False, suffix: str = None,
+                     pages: int = 1, prio: bool = False, fresh: int = 600) -> dict:
     """PC(키움)에 일봉을 맡기고 기다림. suffix: "" KRX 정규장 · "_AL" 통합 · "_NX" NXT (없으면 krx_only로 결정)
+    pages=2 → 600봉 × 2쪽 = 약 1,200봉(약 4년 9개월) · prio → 줄 맨 앞 (화면에서 종목 열 때)
     PC가 꺼져 있으면 빈 값 → 한투로 대체"""
     if suffix is None:
         suffix = "" if krx_only else "_AL"
     store = _daily_store(suffix)
-    need = [c for c in codes if not store.get(c) or time.time() - store[c][0] > 600]
+    now = time.time()
+
+    def needs(c):
+        h = store.get(c)
+        if not h or now - h[0] > fresh:
+            return True
+        return pages > 1 and len(h[1]) < 900 and not _kw_full.get((suffix, c))
+
+    need = [c for c in codes if needs(c)]
     if need:
         if time.time() - _bpc["alive_at"] > 30:
             return {}
         asked = time.time()
-        with _bpc_lock:
-            _bpc["tasks"].append({"kind": "daily_al", "codes": need, "suffix": suffix})
+        new = [c for c in need if asked - _kw_inflight.get((suffix, c, pages), 0) > 20]
+        if new:
+            for c in new:
+                _kw_inflight[(suffix, c, pages)] = asked
+            task = {"kind": "daily_al", "codes": new, "suffix": suffix, "pages": pages}
+            with _bpc_lock:
+                if prio:
+                    _bpc["tasks"].insert(0, task)  # ⚡ 화면에서 연 종목은 검색기 일봉보다 먼저
+                else:
+                    _bpc["tasks"].append(task)
+        since = min(_kw_inflight.get((suffix, c, pages), asked) for c in need) - 0.5
         while time.time() - asked < wait:
+            done = all((store.get(c) or (0,))[0] > since for c in need)
             r = _pc_task_results.get("daily_al")
-            if r and r.get("got", 0) > asked and r.get("suffix", "_AL") == suffix:
+            if not done and r and r.get("got", 0) > since and r.get("suffix", "_AL") == suffix:
+                failed = set(r.get("fail") or [])
+                done = all(c in failed or (store.get(c) or (0,))[0] > since for c in need)
+            if done:
                 break
-            time.sleep(1)
+            time.sleep(0.3)
     return {c: store[c][1] for c in codes if store.get(c)}
 
 
@@ -17637,10 +17715,19 @@ def pc_task_result(payload: dict):
             # 🦀 마스터 검색기용 대량 일봉 (2026-12-02) — 메모리 폭주 안 하게 일반 보관·결과 기록에서 빼기
             _pc_task_results[kind] = {k: v for k, v in payload.items() if k != "data"} | {"got": time.time(), "master": True}
         else:
-            store = _daily_store(payload.get("suffix", "_AL"))
+            sfx_ = payload.get("suffix", "_AL")
+            store = _daily_store(sfx_)
+            full_ = set(payload.get("full") or [])
             for code, rows in (payload.get("data") or {}).items():
                 if rows:
-                    store[code] = (time.time(), sorted(rows, key=lambda x: x["date"]))
+                    # 🧩 2026-12-04: 예전에 더 길게(1,200봉) 받아 둔 옛날 봉은 남기고 최근 봉만 새로 덮기
+                    old = store.get(code)
+                    m = {x["date"]: x for x in (old[1] if old else [])}
+                    for x in rows:
+                        m[x["date"]] = x
+                    store[code] = (time.time(), [m[k] for k in sorted(m)])
+                    if code in full_:
+                        _kw_full[(sfx_, code)] = True
     if kind == "master_scan":  # 🦀 PC 마스터 검색 결과 (2026-12-02)
         _ms_pc_on_result(payload)
     if kind == "sig_scan":  # 🐻 PC 신호 검색 결과 (2026-12-04)
@@ -19296,9 +19383,86 @@ def sepyeong_variants(src: str = "J"):
 @app.get("/api/ping")
 def ping():
     return {"ok": True}
+# ⚡ 2026-12-04 JM "일봉 왜 이렇게 느려": 한투 일봉을 종목별로 기억 (차트·신호가 같은 4년치를 같이 씀)
+#    · 처음 1번만 4년치를 나눠서 동시에 받기 (10번 연속 → 4갈래) · 그다음엔 최근 10일만 다시 받아 덮기
+#    · 옛날 봉은 안 바뀜 · 12시간마다 전체 새로 (액면분할 등 수정주가 반영)
+_KD_HIST: dict = {}   # (code, market) → {"t", "full", "at", "s", "rows": {ymd: 봉}}
+_KD_LOCKS: dict = {}
+_KD_LOCKS_G = threading.Lock()
+_KD_MAX = 80          # 종목×시장 최대 기억 개수 (메모리 보호 — 1개 ≈ 0.6MB)
+
+
+def _kd_lock(key):
+    with _KD_LOCKS_G:
+        lk = _KD_LOCKS.get(key)
+        if lk is None:
+            lk = _KD_LOCKS[key] = threading.Lock()
+        return lk
+
+
+def _kis_daily_par(code: str, s_ymd: str, e_ymd: str, market: str) -> dict:
+    """긴 기간은 1년씩 나눠서 동시에 받기 (한투 초당 20건 한도 안)"""
+    ds, de = datetime.strptime(s_ymd, "%Y%m%d"), datetime.strptime(e_ymd, "%Y%m%d")
+    days = (de - ds).days
+    if days <= 500:
+        return _kis_daily_raw(code, s_ymd, e_ymd, market)
+    n = min(4, days // 380 + 1)
+    step = days / n
+    parts = []
+    for i in range(n):
+        a = ds + timedelta(days=round(i * step) + (1 if i else 0))
+        b = de if i == n - 1 else ds + timedelta(days=round((i + 1) * step))
+        parts.append((a.strftime("%Y%m%d"), b.strftime("%Y%m%d")))
+    import concurrent.futures as _cf
+    out = {}
+    with _cf.ThreadPoolExecutor(max_workers=n) as ex:
+        for r in ex.map(lambda ab: _kis_daily_raw(code, ab[0], ab[1], market), parts):
+            out.update(r)
+    return out
+
+
 def _kis_daily_candles(code: str, start: str, end: str, market: str = "J") -> list:
-    """🛟 한투 일봉 (KRX가 막히거나 점검일 때 대신) — 100개씩 이어 받기 (2026-10-31)"""
+    """🛟 한투 일봉 (KRX가 막히거나 점검일 때 대신) — 100개씩 이어 받기 (2026-10-31) · 기억 안 함 (검색기 등 여러 종목용)"""
+    out = _kis_daily_raw(code, start.replace("-", ""), end.replace("-", ""), market)
+    return [out[k] for k in sorted(out)]
+
+
+def _kis_daily_cached(code: str, start: str, end: str, market: str = "J") -> list:
+    """🛟 한투 일봉 — 종목별 기억 + 최근만 다시 받기 (2026-12-04) · 차트·신호 화면용"""
     s_ymd, e_ymd = start.replace("-", ""), end.replace("-", "")
+    key = (code, market)
+    with _kd_lock(key):
+        now = time.time()
+        n_ = now_kst()
+        hm = n_.hour * 100 + n_.minute
+        ttl = 120 if (n_.weekday() < 5 and 800 <= hm <= 2010) else 1800
+        h = _KD_HIST.get(key)
+        if not h or now - h["full"] > 12 * 3600:
+            s4 = min(s_ymd, (n_ - timedelta(days=1460)).strftime("%Y%m%d"))  # 신호(4년치)와 같이 쓰게 넉넉히
+            rows = _kis_daily_par(code, s4, e_ymd, market)
+            if not rows:
+                return []
+            h = {"t": now, "full": now, "s": s4, "rows": rows}
+        else:
+            if s_ymd < h["s"]:
+                h["rows"].update(_kis_daily_par(code, s_ymd, h["s"], market))
+                h["s"] = s_ymd
+            if now - h["t"] > ttl and h["rows"]:
+                last = max(h["rows"])
+                frm = (datetime.strptime(last, "%Y%m%d") - timedelta(days=10)).strftime("%Y%m%d")
+                h["rows"].update(_kis_daily_raw(code, frm, max(e_ymd, last), market))
+                h["t"] = now
+        h["at"] = now
+        _KD_HIST[key] = h
+        if len(_KD_HIST) > _KD_MAX:
+            for k_ in sorted(_KD_HIST, key=lambda k: _KD_HIST[k].get("at", 0))[: len(_KD_HIST) - _KD_MAX]:
+                _KD_HIST.pop(k_, None)
+        rows = h["rows"]
+        return [rows[k] for k in sorted(rows) if s_ymd <= k <= e_ymd]
+
+
+def _kis_daily_raw(code: str, s_ymd: str, e_ymd: str, market: str = "J") -> dict:
+    """한투 일봉 원본 — 100개씩 이어 받기 (2026-10-31) → {ymd: 봉}"""
     out, cur = {}, e_ymd
     for _ in range(34):  # 100봉씩 최대 3,400봉 (2026-11-23: 주봉·월봉 10년 + 볼린저 300 여유)
         j = kis_get("/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", "FHKST03010100",
@@ -19319,15 +19483,15 @@ def _kis_daily_candles(code: str, start: str, end: str, market: str = "J") -> li
             break
         cur = (datetime.strptime(oldest, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
         time.sleep(0.1)
-    return [out[k] for k in sorted(out)]
+    return out
 
 
-def _regular_daily(code: str, start: str, end: str) -> dict:
+def _regular_daily(code: str, start: str, end: str, cache: bool = False) -> dict:
     """🕘 정규장(KRX 09:00~15:30) 일봉 — 한투 J 먼저 (2026-11-22)
     pykrx·키움 opt10081은 NXT 애프터마켓이 섞인 통합 종가가 나와서 HTS 정규장 차트와 다름 → 한투 J가 안 될 때만 pykrx"""
     for attempt in range(3):  # 차트·신호가 동시에 부르면 한투 초당 한도에 걸려 빈 값이 올 때가 있어서 다시 시도
         try:
-            cs = _kis_daily_candles(code, start, end, "J")
+            cs = (_kis_daily_cached if cache else _kis_daily_candles)(code, start, end, "J")
             if cs:
                 return {"ok": True, "code": code, "candles": cs, "source": "한투J"}
         except Exception as e:
@@ -19427,11 +19591,25 @@ def stock_ohlcv_endpoint(code: str, start: str, end: str, mode: str = "krx", wai
     wait=1이면 키움 일봉이 올 때까지 최대 40초 기다림 (연구·검증용)
     """
     mode = "al" if mode == "al" else "krx"
+    # 🟢 2026-12-04 JM "키움으로 통합·정규장 다 받기": PC 켜져 있으면 키움 일봉 약 1,200봉(4년 9개월)만으로 차트
+    #    → 그 기간을 다 덮으면 한투는 아예 안 부름 · 모자란 옛날 구간·PC 꺼짐일 때만 한투(기억해 둔 것)
+    _sfx0 = "" if mode == "krx" else "_AL"
+    if _OHLCV_CHART_USE_KIWOOM and _pc_alive():
+        _h0 = _daily_store(_sfx0).get(code)
+        _pg = 1 if (_h0 and (len(_h0[1]) >= 900 or _kw_full.get((_sfx0, code)))) else 2  # 이미 길게 있으면 최근 쪽만
+        _kiwoom_daily_al([code], 40 if wait else 8, False, _sfx0, pages=_pg, prio=True, fresh=_kw_daily_fresh_sec())
+        if _kw_covers(code, _sfx0, start):
+            h_ = _daily_store(_sfx0).get(code)
+            cs_ = [c for c in h_[1] if start <= c["date"] <= end]
+            if cs_:
+                return {"ok": True, "code": code, "candles": cs_, "mode": mode, "source": "키움",
+                        "kiwoom_age_sec": round(time.time() - h_[0])}
+    fut_kw = None
     if mode == "krx":
-        base = _regular_daily(code, start, end)
+        base = _regular_daily(code, start, end, cache=True)
     else:
         try:
-            cs = _kis_daily_candles(code, start, end, "UN")
+            cs = _kis_daily_cached(code, start, end, "UN")
             base = {"ok": bool(cs), "code": code, "candles": cs, "source": "KIS",
                     **({} if cs else {"error": "통합 일봉을 못 받았어요"})}
         except Exception as e:
@@ -19446,8 +19624,11 @@ def stock_ohlcv_endpoint(code: str, start: str, end: str, mode: str = "krx", wai
     sfx = "" if mode == "krx" else "_AL"
     store = _daily_store(sfx)
     hit = store.get(code)
-    if _pc_alive() and (not hit or time.time() - hit[0] > _kw_daily_fresh_sec()):
-        _kiwoom_daily_al([code], wait=40 if wait else 8, suffix=sfx)  # PC가 1초마다 확인 → 보통 1~3초
+    if fut_kw is not None:
+        try:
+            fut_kw.result(timeout=45)  # PC가 1초마다 확인 → 보통 1~3초 (한투와 동시에 받는 중)
+        except Exception:
+            pass
         hit = store.get(code)
     src = base.get("source") or ("KRX" if base.get("ok") else "")
     if hit and hit[1]:
