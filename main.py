@@ -16906,10 +16906,34 @@ def _jmw_fill_heavy(items, with_redline, cat):
         _jmw_heavy_busy[cat] = False
 
 
-@app.get("/api/jmw")
-def jmw_list(cat: str = "", with_redline: bool = True):
+# 👥 관심종목 사람별 (2026-12-04 JM) — JM(마스터) · 여자친구 · 동생이 각자 자기 관심종목
+#   owner = 로그인 이메일 · 비우면 JM · 알림(텔레그램 · 창구 평단 추적)은 JM 것만
+JMW_MASTER = os.getenv("JMW_MASTER_EMAIL", "jm4131@naver.com")
+
+
+def _owner(v) -> str:
+    v = str(v or "").strip().lower()
+    return v if "@" in v else JMW_MASTER
+
+
+@app.get("/api/jmw/owners")
+def jmw_owners():
+    """마스터(JM) 화면용 — 관심종목을 가진 사람 목록 + 종목 수"""
     try:
-        q = supabase.table("jm_watchlist").select("*").order("added_at", desc=True)
+        rows = supabase.table("jm_watchlist").select("owner").limit(2000).execute().data or []
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    cnt: dict = {}
+    for r in rows:
+        cnt[r["owner"]] = cnt.get(r["owner"], 0) + 1
+    cnt.setdefault(JMW_MASTER, 0)
+    return {"ok": True, "master": JMW_MASTER, "owners": [{"owner": k, "n": v} for k, v in sorted(cnt.items(), key=lambda x: (x[0] != JMW_MASTER, x[0]))]}
+
+
+@app.get("/api/jmw")
+def jmw_list(cat: str = "", with_redline: bool = True, owner: str = ""):
+    try:
+        q = supabase.table("jm_watchlist").select("*").eq("owner", _owner(owner)).order("added_at", desc=True)
         if cat:
             q = q.eq("category", cat)
         items = q.limit(400).execute().data or []
@@ -16952,14 +16976,15 @@ def jmw_list(cat: str = "", with_redline: bool = True):
 @app.post("/api/jmw/add")
 def jmw_add(payload: dict):
     code, cat = (payload.get("code") or "").strip(), payload.get("category") or "특급 관종"  # 2026-11-23: 기본 칸 = 🌟 특급 관종
+    own = _owner(payload.get("owner"))
     if not code or cat not in JMW_CATS:
         return {"ok": False, "error": "종목코드·칸 확인"}
     if cat in DAYTRADE_CATS:
-        n = len(supabase.table("jm_watchlist").select("id").eq("category", cat).execute().data or [])
+        n = len(supabase.table("jm_watchlist").select("id").eq("owner", own).eq("category", cat).execute().data or [])
         if n >= 10:
             return {"ok": False, "error": f"{cat}은 최대 10종목이에요"}
-    supabase.table("jm_watchlist").upsert({"code": code, "name": payload.get("name") or code, "category": cat,
-                                           "memo": payload.get("memo")}, on_conflict="code,category").execute()
+    supabase.table("jm_watchlist").upsert({"owner": own, "code": code, "name": payload.get("name") or code, "category": cat,
+                                           "memo": payload.get("memo")}, on_conflict="owner,code,category").execute()
     return {"ok": True}
 
 
@@ -16972,12 +16997,13 @@ def jmw_move(payload: dict):
     row = (supabase.table("jm_watchlist").select("*").eq("id", rid).limit(1).execute().data or [None])[0]
     if not row:
         return {"ok": False, "error": "없는 종목"}
+    own = row.get("owner") or JMW_MASTER
     if cat in DAYTRADE_CATS:
-        n = len(supabase.table("jm_watchlist").select("id").eq("category", cat).execute().data or [])
+        n = len(supabase.table("jm_watchlist").select("id").eq("owner", own).eq("category", cat).execute().data or [])
         if n >= 10:
             return {"ok": False, "error": f"{cat}은 최대 10종목이에요"}
-    supabase.table("jm_watchlist").upsert({"code": row["code"], "name": row["name"], "category": cat, "memo": row.get("memo")},
-                                           on_conflict="code,category").execute()
+    supabase.table("jm_watchlist").upsert({"owner": own, "code": row["code"], "name": row["name"], "category": cat, "memo": row.get("memo")},
+                                           on_conflict="owner,code,category").execute()
     supabase.table("jm_watchlist").delete().eq("id", rid).execute()
     return {"ok": True}
 
@@ -16985,7 +17011,7 @@ def jmw_move(payload: dict):
 @app.post("/api/jmw/remove")
 def jmw_remove(payload: dict):
     """종목코드+칸으로 빼기 (🦀 ★ 다시 누를 때)"""
-    supabase.table("jm_watchlist").delete().eq("code", payload.get("code")).eq("category", payload.get("category") or "당일 눌림").execute()
+    supabase.table("jm_watchlist").delete().eq("owner", _owner(payload.get("owner"))).eq("code", payload.get("code")).eq("category", payload.get("category") or "당일 눌림").execute()
     return {"ok": True}
 
 
@@ -17107,7 +17133,7 @@ def _daytrade_touch_check():
         return
     try:
         # 🎯 터치 알림은 '당일 눌림'(3분봉 기존 방식)만 — 당일 JM은 알림 없이 화면에서만 (2026-11-01 JM)
-        rows = supabase.table("jm_watchlist").select("code,name,category,start_at,end_at").eq("category", "당일 눌림").limit(10).execute().data or []
+        rows = supabase.table("jm_watchlist").select("code,name,category,start_at,end_at").eq("owner", JMW_MASTER).eq("category", "당일 눌림").limit(10).execute().data or []
     except Exception:
         return
     tok, chat = bot("daytrade")
@@ -17161,7 +17187,7 @@ def daytrade_touch_preview():
     """지금 당일매매 종목들의 3분봉 세력평단·거리 미리 보기 (알림은 안 보냄)"""
     out = []
     try:
-        rows = supabase.table("jm_watchlist").select("code,name,category,start_at,end_at").in_("category", DAYTRADE_CATS).limit(20).execute().data or []
+        rows = supabase.table("jm_watchlist").select("code,name,category,start_at,end_at").eq("owner", JMW_MASTER).in_("category", DAYTRADE_CATS).limit(20).execute().data or []
     except Exception as e:
         return {"ok": False, "error": str(e)}
     for r in rows:
@@ -17507,7 +17533,7 @@ def _run_broker_pc_track():
     _bpc["track_at"] = time.time()
     # ⭐ 관심종목 '당일매매' 칸은 열어보지 않아도 장 내내 자동 추적 (2026-10-31)
     try:
-        for r in supabase.table("jm_watchlist").select("code").in_("category", DAYTRADE_CATS + ["특급 관종", "분봉 눌림"]).limit(30).execute().data or []:  # 🌟 특급 관종도 창구 평단 추적
+        for r in supabase.table("jm_watchlist").select("code").eq("owner", JMW_MASTER).in_("category", DAYTRADE_CATS + ["특급 관종", "분봉 눌림"]).limit(30).execute().data or []:  # 🌟 특급 관종도 창구 평단 추적
             _bpc["tracked"][r["code"]] = time.time()
     except Exception:
         pass
@@ -18897,7 +18923,7 @@ def _sig_pc_ask(wait: int = 60, days: int = 20):
 
 
 @app.get("/api/sig-scan")
-def sig_scan(date: str = "", types: str = "gky", fresh: int = 0, limit: int = 300):
+def sig_scan(date: str = "", types: str = "gky", fresh: int = 0, limit: int = 300, owner: str = ""):
     """🐻 신호 검색기 — date(없으면 마지막 날) 그날 뜬 🐻 곰발 · 🦀 꽃게 · ▲ 역배정초 (types = g·k·y 조합)"""
     rec = _sig_pc.get("rec")
     note = ""
@@ -18916,7 +18942,7 @@ def sig_scan(date: str = "", types: str = "gky", fresh: int = 0, limit: int = 30
     rows.sort(key=lambda r: (-(int(r.get("g", False)) + int(r.get("k", False)) + int(r.get("y", False))), -(r.get("amt") or 0)))
     watch = set()
     try:
-        watch = {x["code"] for x in (supabase.table("master_watch").select("code").execute().data or [])}
+        watch = {x["code"] for x in (supabase.table("master_watch").select("code").eq("owner", _owner(owner)).execute().data or [])}
     except Exception:
         pass
     for r in rows:
@@ -19110,9 +19136,9 @@ def _mw_extra(bars: list) -> dict:
 
 
 @app.get("/api/master-watch")
-def master_watch_list():
+def master_watch_list(owner: str = ""):
     try:
-        rows = supabase.table("master_watch").select("code,name,start_date").execute().data or []
+        rows = supabase.table("master_watch").select("code,name,start_date").eq("owner", _owner(owner)).execute().data or []
     except Exception as e:
         return {"ok": False, "error": str(e)[:200]}
     codes = [r["code"] for r in rows]
@@ -19171,14 +19197,14 @@ def master_watch_add(payload: dict):
     start = str(payload.get("start") or "")[:10]
     if not re.match(r"^[0-9A-Z]{6}$", code) or not re.match(r"^\d{4}-\d{2}-\d{2}$", start):
         return {"ok": False, "error": "종목코드·시작일 확인"}
-    supabase.table("master_watch").upsert({"code": code, "name": str(payload.get("name") or code)[:40], "start_date": start}).execute()
+    supabase.table("master_watch").upsert({"owner": _owner(payload.get("owner")), "code": code, "name": str(payload.get("name") or code)[:40], "start_date": start}, on_conflict="owner,code").execute()
     return {"ok": True}
 
 
 @app.post("/api/master-watch/del")
 def master_watch_del(payload: dict):
     code = str(payload.get("code") or "").strip().upper()
-    supabase.table("master_watch").delete().eq("code", code).execute()
+    supabase.table("master_watch").delete().eq("owner", _owner(payload.get("owner"))).eq("code", code).execute()
     return {"ok": True}
 
 
@@ -19415,11 +19441,12 @@ def stock_ohlcv_endpoint(code: str, start: str, end: str, mode: str = "krx", wai
         base["mode"] = mode
         base["source"] = base.get("source") or ("KRX" if base.get("ok") else "한투")
         return base
-    # 🟢 2026-12-04: 정규장·통합 모두 키움 기본 일봉(종목코드 그대로) — 사부님 OPEN BOOK(키움 연동)과 같은 데이터
-    store = _kk_daily
+    # 🟢 2026-12-04: 키움 일봉 — 정규장 = 키움 기본(종목코드 그대로 · 사부님 값과 일치) · 통합 = 키움 _AL (프리·애프터 거래량 포함)
+    sfx = "" if mode == "krx" else "_AL"
+    store = _daily_store(sfx)
     hit = store.get(code)
     if _pc_alive() and (not hit or time.time() - hit[0] > _kw_daily_fresh_sec()):
-        _kiwoom_daily_al([code], wait=40 if wait else 8, suffix="")  # PC가 1초마다 확인 → 보통 1~3초
+        _kiwoom_daily_al([code], wait=40 if wait else 8, suffix=sfx)  # PC가 1초마다 확인 → 보통 1~3초
         hit = store.get(code)
     src = base.get("source") or ("KRX" if base.get("ok") else "")
     if hit and hit[1]:
