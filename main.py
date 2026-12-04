@@ -11254,9 +11254,13 @@ def _q_line(sym, label):
     return f"{'🔴▲' if q['pct'] > 0 else '🔵▼' if q['pct'] < 0 else '⚪'} {label} {q['price']:,.2f} ({q['pct']:+.2f}%)"
 
 
+JMW_MASTER_UID = os.environ.get("JMW_MASTER_UID", "6bd921c1-e10e-466c-949f-46c86d4b0760")  # jm4131@naver.com (2026-12-04)
+
+
 def _global_watch_rows():
+    """📨 해외 텔레그램 알림용 — JM 것만 (여자친구·동생 해외 관심종목은 알림에서 뺌, 2026-12-04)"""
     try:
-        return supabase.table("global_watchlist").select("symbol,name,target_price,stop_price").execute().data or []
+        return supabase.table("global_watchlist").select("symbol,name,target_price,stop_price").eq("user_id", JMW_MASTER_UID).execute().data or []
     except Exception:
         return []
 
@@ -17577,7 +17581,7 @@ def _run_broker_pc_track():
     _bpc["track_at"] = time.time()
     # ⭐ 관심종목 '당일매매' 칸은 열어보지 않아도 장 내내 자동 추적 (2026-10-31)
     try:
-        for r in supabase.table("jm_watchlist").select("code").eq("owner", JMW_MASTER).in_("category", DAYTRADE_CATS + ["특급 관종", "분봉 눌림"]).limit(30).execute().data or []:  # 🌟 특급 관종도 창구 평단 추적
+        for r in supabase.table("jm_watchlist").select("code").eq("owner", JMW_MASTER).in_("category", DAYTRADE_CATS + ["특급 관종", "분봉 눌림", "단타", "단기스윙"]).limit(30).execute().data or []:  # 🌟 특급 관종도 창구 평단 추적
             _bpc["tracked"][r["code"]] = time.time()
     except Exception:
         pass
