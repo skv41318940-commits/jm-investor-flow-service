@@ -17616,6 +17616,8 @@ def pc_task_result(payload: dict):
                     store[code] = (time.time(), sorted(rows, key=lambda x: x["date"]))
     if kind == "master_scan":  # 🦀 PC 마스터 검색 결과 (2026-12-02)
         _ms_pc_on_result(payload)
+    if kind == "sig_scan":  # 🐻 PC 신호 검색 결과 (2026-12-04)
+        _sig_pc_on_result(payload)
     if kind == "tick_archive" and "days" in payload:  # 💾 PC 체결 기록 보관 끝 (2026-12-02)
         _tick_archive_on_result(payload)
     if kind == "tick_rows":  # 큰 데이터라 결과 기록은 그대로 두되 오래 안 남게
@@ -18597,6 +18599,7 @@ def _db_job(mode: str = "update"):
             _db_job_kiwoom()
             _ms_pc_ask(MS_DEFAULT, wait=180)  # 다 받으면 PC가 사부님 기본값으로 검색 → 결과 저장
             _ms_pc_ask(MS_DEFAULT1, wait=180)  # 🟣 조건 1도
+            _sig_pc_ask(wait=180)  # 🐻 신호 검색도 (2026-12-04)
             if _db_store:
                 st["last_day"] = max(v["d"][-1] for v in _db_store.values())
             _ms_cache.clear()
@@ -18838,6 +18841,12 @@ def _ms_pc_on_result(payload: dict):
 
 def _ms_pc_restore():
     try:
+        r = supabase.table("brief_cache").select("data").eq("key", "sig_scan").limit(1).execute().data
+        if r and r[0].get("data"):
+            _sig_pc["rec"] = r[0]["data"]
+    except Exception:
+        pass
+    try:
         for key_ in ("master_scan", "master_scan1"):
             r = supabase.table("brief_cache").select("data").eq("key", key_).limit(1).execute().data
             if r and r[0].get("data"):
@@ -18847,6 +18856,75 @@ def _ms_pc_restore():
                 _db_state["pc_db"] = d.get("stats") or _db_state.get("pc_db")
     except Exception as e:
         print(f"[master] 지난 결과 불러오기 실패: {e}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 🐻 신호 검색기 (2026-12-04 JM) — PC 키움 일봉 전 종목에 차트와 같은 공식으로 곰발·꽃게·역배정초
+#   최근 20거래일 동안 뜬 종목을 PC가 한 번에 계산 → 서버는 날짜별로 골라서 보여줌 (HTS 봉전기준처럼 과거 날짜도)
+#   ⚠️ 거래대금은 키움 일봉 거래대금 (차트 신호는 통합 거래대금이라 경계 종목은 가끔 다를 수 있음)
+# ══════════════════════════════════════════════════════════════════════════
+_sig_pc: dict = {"rec": None}
+
+
+def _sig_pc_on_result(payload: dict):
+    rows = []
+    for r in payload.get("rows") or []:
+        r = dict(r)
+        r["name"] = _db_names.get(r["code"], r["code"])
+        r["amount_eok"] = round((r.get("amt") or 0) / 1e8, 1)
+        rows.append(r)
+    rec = {"at": time.time(), "rows": rows, "dates": payload.get("dates") or sorted({x["date"] for x in rows}),
+           "scanned": payload.get("scanned"), "last_day": payload.get("last_day"), "sec": payload.get("sec")}
+    _sig_pc["rec"] = rec
+    try:
+        supabase.table("brief_cache").upsert({"key": "sig_scan", "data": rec, "updated_at": now_kst().isoformat()}).execute()
+    except Exception:
+        pass
+
+
+def _sig_pc_ask(wait: int = 60, days: int = 20):
+    if time.time() - _bpc["alive_at"] > 60:
+        return None
+    asked = time.time()
+    with _bpc_lock:
+        _bpc["tasks"].append({"kind": "sig_scan", "params": {"days": days}})
+    while time.time() - asked < wait:
+        rec = _sig_pc.get("rec")
+        if rec and rec["at"] > asked:
+            return rec
+        time.sleep(1)
+    return None
+
+
+@app.get("/api/sig-scan")
+def sig_scan(date: str = "", types: str = "gky", fresh: int = 0, limit: int = 300):
+    """🐻 신호 검색기 — date(없으면 마지막 날) 그날 뜬 🐻 곰발 · 🦀 꽃게 · ▲ 역배정초 (types = g·k·y 조합)"""
+    rec = _sig_pc.get("rec")
+    note = ""
+    if fresh or not rec or time.time() - rec["at"] > 6 * 3600:
+        got = _sig_pc_ask()
+        if got:
+            rec = got
+        elif not rec:
+            return {"ok": False, "error": "PC가 꺼져 있고 지난 결과도 없어요"}
+        else:
+            note = "PC가 꺼져 있어서 지난 결과를 보여줘요"
+    dates = rec.get("dates") or []
+    day = date[:10] if date else (dates[-1] if dates else "")
+    want = set(types or "gky")
+    rows = [r for r in rec["rows"] if r["date"] == day and any(r.get(t) for t in want)]
+    rows.sort(key=lambda r: (-(int(r.get("g", False)) + int(r.get("k", False)) + int(r.get("y", False))), -(r.get("amt") or 0)))
+    watch = set()
+    try:
+        watch = {x["code"] for x in (supabase.table("master_watch").select("code").execute().data or [])}
+    except Exception:
+        pass
+    for r in rows:
+        r["watch"] = r["code"] in watch
+    cnt = {t: sum(1 for r in rec["rows"] if r["date"] == day and r.get(t)) for t in "gky"}
+    return {"ok": True, "date": day, "dates": dates, "count": cnt, "rows": rows[:limit], "total": len(rows),
+            "scanned": rec.get("scanned"), "last_day": rec.get("last_day"), "updated": rec.get("at"), "note": note,
+            "src": "🟢 키움 일봉 (PC)"}
 
 
 def _ms_pc_ask(p: dict, wait: int = 45):
