@@ -7434,14 +7434,14 @@ def _build_watch_candidates() -> str:
             snap = r[0]["data"] if r else None
         tl = []
         _sd, _sg, _sk = _prev_sig_sets()  # 🐻 곰발 · 🦀 꽃게 = 전 거래일 HTS 확정 (2026-11-22 JM)
-        sm = lambda c: (" 🐻" if c in _sg else "") + (" 🦀" if c in _sk else "")
+        sm = lambda c: (" 🐻" if c in _sg else "")  # 🐻 곰발만 (2026-12-07 JM)
         for t in (snap or {}).get("themes") or _theme_top_now():
             tl.append(f"· {t['name']} {t['pct']:+.1f}%")
             for x in t["stocks"]:
                 tl.append(f"   {x['name']}{sm(x['code'])} {x['pct']:+.1f}% 🔗 {_stock_link(x['code'])}")
         if tl:
             lines.append("🔥 전일 강세 테마" + (f" ({snap.get('date')} 마감)" if snap else "") + "\n" + "\n".join(tl)
-                         + "\n   🐻 곰발 · 🦀 꽃게 = 전일 HTS 신호")
+                         + "\n   🐻 곰발 = 전일 HTS 곰발 검색기")
     except Exception as e:
         print(f"[brief:candidates] 테마 실패: {e}")
     # ③ 전일 장 마감 후 ~ 오늘 아침 실적 공시 — 뺌 (11:00 공시 총정리에서)
@@ -7689,14 +7689,14 @@ def build_rally_brief(top_n: int = 20, min_value_eok: float = 50):
     pc_gom = {x["code"] for x in (_pcd.get("big") or [])}
     pc_gomt = {x["code"] for x in (_pcd.get("gomt") or [])}  # HTS 곰발 통합 (PC)
 
-    pc_kkot = {x["code"] for x in (_pcd.get("kkot") or []) if x.get("code")}  # ⚪ 흰색(지금 만족)만 — 빠진 회색은 뺌
+    pc_big = {x["code"] for x in (_pcd.get("big") or []) if x.get("code")}  # ⚪ 흰색(지금 만족)만 — 빠진 회색은 뺌
 
-    def gom_mark(code):  # 🦀 오늘 꽃게 검색기에 있으면 (2026-11-22 JM: 곰발 대신 꽃게만)
-        return " 🦀" if code in pc_kkot else ""
+    def gom_mark(code):  # 🐻 오늘 곰발 검색기에 있으면 (2026-12-07 JM: 알림은 곰발만)
+        return " 🐻" if code in pc_big else ""
 
     lines = [f"🚀 아침 상승 랭킹 ({now.month}/{now.day} 09:00~{now.strftime('%H:%M')} 기준)\n━━━━━━━━━━━━",
              "등락률 TOP 12 + 거래대금 TOP 12 종합 순위 (두 순위 합) · 거래대금 50억 이상 · ETF·스팩·우선주 제외",
-             "🦀 = 오늘 꽃게 검색기 (HTS)"]
+             "🐻 = 오늘 곰발 검색기 (HTS)"]
     try:
         reasons = _rally_reasons(rows)
     except Exception as e:
@@ -12549,7 +12549,7 @@ def _run_al_minute_save():
     except Exception:
         pass
     d = _crab_pc.get("data") or {}
-    for k in ("big", "kkot", "yeok", "newvol"):
+    for k in DT_KEYS:
         codes += [x["code"] for x in d.get(k, []) or []]
         codes += [x["code"] for x in d.get(f"{k}_removed", []) or []]
     try:  # 🦀 마스터 검색기 결과도 (2026-12-02)
@@ -14218,19 +14218,22 @@ def _crab_big_alert(payload: dict):
                 break
 
 
-def _kkot_today_set() -> set:
-    """🦀 오늘 꽃게 종목 — 15:31~ 저장된 HTS 확정(꽃게 검색기)이 있으면 그것, 없으면 지금 PC 꽃게 검색기 목록 (2026-11-22)"""
+def _gom_today_set() -> set:
+    """🐻 오늘 곰발 종목 (2026-12-07 JM: 알림은 곰발만) — 15:31~ 저장된 HTS 확정이 있으면 그것, 없으면 지금 PC 곰발 검색기(흰색)"""
     today = now_kst().strftime("%Y-%m-%d")
-    if _hts_sig.get("day") == today and (_hts_sig.get("k") or _hts_sig.get("saved")):
-        return set(_hts_sig.get("k") or [])
+    if _hts_sig.get("day") == today and (_hts_sig.get("g") or _hts_sig.get("saved")):
+        return set(_hts_sig.get("g") or [])
     d = _crab_pc.get("data") or {}
-    return {x.get("code") for x in (d.get("kkot") or []) if x.get("code")}
+    return {x.get("code") for x in (d.get("big") or []) if x.get("code")}
+
+
+_kkot_today_set = _gom_today_set  # 예전 이름 호환
 
 
 def _gom_mark(code: str) -> str:
-    """🦀 꽃게 표시 (2026-11-22 JM: 곰발 대신 꽃게만) — 오늘 꽃게 검색기에 있으면 ' 🦀'"""
+    """🐻 곰발 표시 (2026-12-07 JM) — 오늘 곰발 검색기에 있으면 ' 🐻'"""
     try:
-        return " 🦀" if code in _kkot_today_set() else ""
+        return " 🐻" if code in _gom_today_set() else ""
     except Exception:
         return ""
 
@@ -14247,17 +14250,19 @@ def _prev_sig_sets() -> tuple:
                 return day, set(d.get("g") or []), set(d.get("k") or [])
     except Exception:
         pass
-    pday, items = _gom_prev_day_items()  # HTS 확정 저장 전이면 어제 꽃게 포착이라도
-    return pday, set(), set(items)
+    pday, items = _gom_prev_day_items()  # HTS 확정 저장 전이면 어제 곰발 포착이라도 (2026-12-07)
+    return pday, set(items), set()
 
 
 # ⚡ 단타 검색기 5종 키 (2026-11-07) — crab 큰형님 자전거 · small 완빨 · bong3 봉삼이 · gomt 곰발 통합 · big 곰발
 CRAB_KEYS = ("big",)  # 🗑 2026-11-23 JM: 단타 검색기(crab·small·bong3·gomt) 삭제 → 곰발만 (꽃게·역배정초·신고거래량은 따로)
+# 📈 데이 트레이딩 오른쪽 칸 6개 (2026-12-07 JM) — 완빨 · 애프터완빨 · 큰형님 자전거 · 곰발 · 불타는 곰발 · 역배정초
+DT_KEYS = ("wan", "awan", "bike", "big", "fire", "yeok")
 
 
 # 🦀 오늘 꽃게에 한 번이라도 잡힌 종목 (편입 + 이탈) — 다음 날 08:40 NXT 프리마켓에 씀
 #    (2026-11-07 곰발로 시작 → 2026-11-22 JM: 꽃게로 바꿈, 저장 키 kkot_day · kkot_snap)
-_DAY_KEY, _SNAP_KEY, _DAY_SRC = "kkot_day", "kkot_snap", ("kkot", "kkot_removed")
+_DAY_KEY, _SNAP_KEY, _DAY_SRC = "gom_day", "gom_snap", ("big", "big_removed")  # 🐻 2026-12-07 JM: 꽃게 → 곰발
 _gom_day = {"day": "", "items": {}, "saved": 0}
 
 
@@ -14305,12 +14310,12 @@ def _white_only(day: str, items: dict) -> dict:
     """⚪ 흰색만 (2026-11-22 JM) — 그날 정규장 마감(15:31~) HTS 확정 꽃게에 남은 종목만. 확정 기록이 없으면 그대로"""
     try:
         if _hts_sig.get("day") == day and _hts_sig.get("saved"):
-            k = set(_hts_sig.get("k") or [])
+            k = set(_hts_sig.get("g") or [])
         else:
             r = supabase.table("brief_cache").select("data").eq("key", f"hts_sig:{day}").limit(1).execute().data
             if not r:
                 return items
-            k = set((r[0]["data"] or {}).get("k") or [])
+            k = set((r[0]["data"] or {}).get("g") or [])
         return {c: n for c, n in items.items() if c in k}
     except Exception:
         return items
@@ -14488,6 +14493,7 @@ def _hts_sig_save(payload: dict):
     if time.time() - _hts_sig["saved"] < 180 and _hts_sig["day"] == now.strftime("%Y-%m-%d"):
         return  # 3분에 한 번만 (마지막 저장이 16:00 직전 값)
     big = sorted({x["code"] for x in (payload.get("big") or []) if x.get("code")})
+    names = {x["code"]: x.get("name") or x["code"] for x in (payload.get("big") or []) if x.get("code")}
     k = sorted({x["code"] for x in (payload.get("kkot") or []) if x.get("code")})
     y = sorted({x["code"] for x in (payload.get("yeok") or []) if x.get("code")})
     day = now.strftime("%Y-%m-%d")
@@ -14495,17 +14501,10 @@ def _hts_sig_save(payload: dict):
     def work():
         _hts_sig["busy"] = True
         try:
-            g = []
-            for c in big:
-                try:
-                    if _gom_today_ok(c):
-                        g.append(c)
-                except Exception:
-                    pass
-                time.sleep(0.15)
+            g = list(big)  # 🐻 2026-12-07 JM: HTS 곰발 검색기 = A~O 그대로가 곰발 신호 (예전 M·J·!HOT·V 추가 확인 삭제)
             _hts_sig.update({"day": day, "g": g, "k": k, "y": y, "saved": time.time()})
             supabase.table("brief_cache").upsert({"key": f"hts_sig:{day}", "data": {"day": day, "g": g, "k": k, "y": y,
-                                                  "big": big}, "updated_at": now_kst().isoformat()}).execute()
+                                                  "big": big, "names": names}, "updated_at": now_kst().isoformat()}).execute()
             _hts_sig_cache["at"] = 0
             print(f"[hts_sig] {day} 저장 — 곰발 {len(g)}/{len(big)} · 꽃게 {len(k)} · 역배정초 {len(y)}")
         except Exception as e:
@@ -14542,7 +14541,7 @@ def _hts_sig_map() -> dict:
 #   5분 넘게 빠졌다가 다시 들어와야 인정 (잠깐 깜빡이는 건 무시) · 하루 종목당 알림 1번 · 정규장 09:00~15:20
 # ══════════════════════════════════════════════════════════════════════════
 GOM_RE_MIN_OUT = 300
-GOM_RE_ALERT = {"kkot"}  # 🔔 2026-11-22 JM: 알림은 🦀 꽃게 3번 후보만 (곰발은 화면 🔁 배지로만)
+GOM_RE_ALERT = {"big"}  # 🔔 2026-12-07 JM: 텔레그램 알림은 🐻 곰발만 (꽃게 삭제)
 _re_queue: list = []      # 보낼 3번 후보 (알림 시간표와 안 겹치게 모아서 한 번에)
 
 
@@ -14561,7 +14560,7 @@ def _re_flush():
         return
     items = list(_re_queue)
     _re_queue.clear()
-    lines = [f"🔁 꽃게 3번 후보 {len(items)}종목 (1번 → 2번 빠짐 → 다시 편입)"]
+    lines = [f"🔁 곰발 3번 후보 {len(items)}종목 (1번 → 2번 빠짐 → 다시 편입)"]
     for r in items:
         nm_q = requests.utils.quote(r["name"])
         pct = r.get("pct")
@@ -14569,7 +14568,7 @@ def _re_flush():
                      + f" · {r['first']}→{r['out']}→{r['re']}\n  https://jm-tracker.vercel.app/day-trading?code={r['code']}&name={nm_q}")
     lines.append("👉 3-1번 안착 · 세력평단(돈의 중심) 확인")
     threading.Thread(target=send_telegram, args=("\n".join(lines),), daemon=True).start()
-_gom_re_all = {k: {"day": "", "seen": {}, "out": {}, "re": {}, "last": 0.0, "n": 0, "saved": 0.0} for k in ("big", "kkot")}
+_gom_re_all = {k: {"day": "", "seen": {}, "out": {}, "re": {}, "last": 0.0, "n": 0, "saved": 0.0} for k in ("big",)}
 _gom_re = _gom_re_all["big"]
 
 
@@ -14680,7 +14679,7 @@ _sig_busy = {"on": False}
 _sig_series_cache: dict = {}  # code → (시각, 결과)
 
 
-def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = True, tests: list = None, yeok_v: int = 5, y2_a1: bool = True, last_only: bool = False) -> tuple:
+def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = True, tests: list = None, yeok_v: int = 5, y2_a1: bool = True, last_only: bool = False, ao: bool = False) -> tuple:
     """🐻 곰발 · 🦀 꽃게 · ▲ 역배정초 날짜 계산 (국내·해외 공용, 2026-11-22 분리) → (g, k, gi, y)
     A = 원화 거래대금 (해외는 환율 곱해서 넣음)"""
     n = len(b)
@@ -14745,6 +14744,25 @@ def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = Tr
         V3 = CHG[t] >= 8 and V[t] > V[t - 1]
         return A_ and BCD and E_ and F_ and GH and I_ and J_ and K_ and M_ and not HOT and (V1 or V2 or V3)
 
+    def gom_ao(t):
+        """🐻 곰발 A~O (2026-12-07 JM 확정 · HTS 곰발 검색기와 같음 · 내 계산 HTS와 95% 일치)
+        A 26봉 내 거래대금 500억 · B/C/D 1·2·3봉전 종가 대비 −2.5/−3/−3% 이상 · E 22봉 내 시가대비종가 +8%
+        F 10봉 내 전일대비 −5% 이하 · G/H 종가 > 전일 시가 or 전일 종가 · I 고가 > 5이평 · J 고가 ≥ 전일 고가 −3%
+        !K 5이평 3번 연속 상승 아님 · L 시가대비종가 −1% 이상 · O 이격도(5) 102.6 이상"""
+        if t < 25 or m5[t - 3] is None:
+            return False
+        if not (max(A[t - 25:t + 1]) >= 5e10):
+            return False
+        if not (C[t] >= C[t - 1] * 0.975 and C[t] >= C[t - 2] * 0.97 and C[t] >= C[t - 3] * 0.97):
+            return False
+        if not (max(OCHG[max(0, t - 21):t + 1]) >= 8 and min(CHG[max(1, t - 9):t + 1]) <= -5):
+            return False
+        if not ((C[t] > O[t - 1] or C[t] > C[t - 1]) and H[t] > m5[t] and H[t] >= H[t - 1] * 0.97):
+            return False
+        if m5[t] > m5[t - 1] > m5[t - 2] > m5[t - 3]:
+            return False
+        return OCHG[t] >= -1 and C[t] >= m5[t] * 1.026
+
     def crab_new(t):
         """🦀 꽃게 (2026-11-21 확정 · HTS 검색기/수식관리 '꽃게' A~R과 같음)"""
         if t < 39 or m5[t - 4] is None:
@@ -14767,7 +14785,7 @@ def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = Tr
 
     for t in range(max(6, n - 1) if last_only else 6, n):  # last_only = 마지막 봉만 (분봉 신호 시각 찾기용, 2026-11-22)
         # 🐻 곰발 · 🦀 꽃게 (2026-11-22 교체 — 옛 곰발·곰발 통합 삭제)
-        if gom_new(t):
+        if (gom_ao(t) if ao else gom_new(t)):  # 🇰🇷 국내 = A~O (2026-12-07) · 🌎 해외 = 예전 곰발 그대로
             g_dates.append(b[t]["date"])
         if crab_new(t):
             k_dates.append(b[t]["date"])
@@ -14854,6 +14872,53 @@ def _kw_sig_bars(code: str, start: str, wait: bool):
     return b, A
 
 
+def _gom_extra(b: list, A: list, g_dates: list) -> dict:
+    """⭐ 곰발 패턴 · 🔥 거래량 · 📏 매수 자리 (2026-12-07 JM)
+    ⭐ = 거래대금 기준봉(500억 · 고가 전일 +15% · 고가/저가 15% · 몸통 +9%) → 음봉 2~3개 연속 → 양봉 + 종가 5이평 돌파
+         (1분봉 1년 99번: 기준선 매수 승률 66% · 지지1 51%)
+    🔥 = 🐻·⭐ 뜬 날 거래량 전일의 1.5배 이상 (⭐ 지지1 승률 51 → 59%)
+    📏 lv = 가장 최근 신호의 기준선(세평) · 지지1(−1σ) · 손절(지지1 −3%)
+         시작봉 = ⭐면 기준봉 · 🐻만이면 26봉 안 거래대금 제일 큰 봉 · active = 신호 뒤 3봉 안"""
+    n = len(b)
+    if n < 30:
+        return {"gs": [], "gf": [], "lv": None}
+    C = [x["close"] for x in b]; O = [x["open"] for x in b]; H = [x["high"] for x in b]; L = [x["low"] for x in b]
+    V = [x.get("volume") or 0 for x in b]
+    m5 = [None] * n
+    for t in range(4, n):
+        m5[t] = sum(C[t - 4:t + 1]) / 5
+    star, star_k = [], {}
+    for t in range(8, n):
+        if not (C[t] > O[t] and m5[t] and m5[t - 1] and C[t] > m5[t] and C[t - 1] <= m5[t - 1]):
+            continue
+        for N in (2, 3):
+            k = t - N - 1
+            if k < 1 or not all(C[j] < O[j] for j in range(k + 1, t)):
+                continue
+            if A[k] > 5e10 and H[k] > C[k - 1] * 1.15 and H[k] > L[k] * 1.15 and C[k] > O[k] * 1.09:
+                star.append(b[t]["date"]); star_k[t] = k
+                break
+    idx = {x["date"]: i for i, x in enumerate(b)}
+    sig_t = sorted({idx[d] for d in list(g_dates) + star if d in idx})
+    fire = [b[t]["date"] for t in sig_t if t > 0 and V[t - 1] and V[t] >= V[t - 1] * 1.5]
+    lv = None
+    if sig_t:
+        t = sig_t[-1]
+        k = star_k.get(t)
+        if k is None:
+            lo = max(0, t - 25)
+            k = max(range(lo, t + 1), key=lambda j: A[j])
+        tp = [(H[j] + L[j] + C[j]) / 3 for j in range(k, t + 1)]
+        w = [V[j] or 1 for j in range(k, t + 1)]
+        sw = sum(w)
+        vw = sum(p * q for p, q in zip(tp, w)) / sw
+        sd = max(0.0, sum(p * p * q for p, q in zip(tp, w)) / sw - vw * vw) ** 0.5
+        d = b[t]["date"]
+        lv = {"d": d, "base": b[k]["date"], "vw": round(vw), "s1": round(vw - sd), "stop": round((vw - sd) * 0.97),
+              "star": d in star, "fire": d in fire, "gom": d in set(g_dates), "after": n - 1 - t, "active": n - 1 - t <= 3}
+    return {"gs": star, "gf": fire, "lv": lv}
+
+
 def _jm_signal_series(code: str, kw_wait: bool = False) -> dict:
     """일봉 전체에서 🐻 곰발 · ▲ 역배정초가 뜬 날짜들 (차트 표시 + 검색기 '오늘 신호'에 같이 씀)"""
     c = _sig_series_cache.get(code)
@@ -14867,9 +14932,10 @@ def _jm_signal_series(code: str, kw_wait: bool = False) -> dict:
         b, A = kw
         C = [x["close"] for x in b]; H = [x["high"] for x in b]; O = [x["open"] for x in b]
         _y2: list = []
-        g_dates, k_dates, gi_dates, y_dates = _sig_compute(b, C, H, O, A, tests=_y2, yeok_v=6, y2_a1=False)
+        g_dates, k_dates, gi_dates, y_dates = _sig_compute(b, C, H, O, A, tests=_y2, yeok_v=6, y2_a1=False, ao=True)
         last = b[-1]["date"] if b else ""
         res = {"ok": True, "code": code, "bars": len(b), "g": g_dates, "k": k_dates, "gi": gi_dates, "y": y_dates, "y2": _y2[0] if _y2 else [],
+               **_gom_extra(b, A, g_dates),
                "today": {"g": bool(g_dates and g_dates[-1] == last), "k": bool(k_dates and k_dates[-1] == last),
                          "gi": False, "y": bool(y_dates and y_dates[-1] == last)},
                "last": last, "source": "키움"}
@@ -14916,10 +14982,11 @@ def _jm_signal_series(code: str, kw_wait: bool = False) -> dict:
         pass
 
     _y2: list = []
-    g_dates, k_dates, gi_dates, y_dates = _sig_compute(b, C, H, O, A, tests=_y2, yeok_v=6, y2_a1=False)  # 🇰🇷 역배정초 = A1 제외 + 바닥 6봉 · 역배정초2 = A1 제외 + 5봉
+    g_dates, k_dates, gi_dates, y_dates = _sig_compute(b, C, H, O, A, tests=_y2, yeok_v=6, y2_a1=False, ao=True)  # 🇰🇷 역배정초 = A1 제외 + 바닥 6봉 · 역배정초2 = A1 제외 + 5봉
     last = b[-1]["date"] if b else ""
     # 🦀 검색기 '일봉 신호' = 사부님 점 구조 (11/2 마감 16종목 비교로 확인): 종가 > 5이평 · 전일보다 상승 마감 · 양봉
     res = {"ok": True, "code": code, "bars": n, "g": g_dates, "k": k_dates, "gi": gi_dates, "y": y_dates, "y2": _y2[0] if _y2 else [],
+           **_gom_extra(b, A, g_dates),
            "today": {"g": bool(g_dates and g_dates[-1] == last), "k": bool(k_dates and k_dates[-1] == last),
                      "gi": False, "y": bool(y_dates and y_dates[-1] == last)},
            "last": last, "source": sig_src}
@@ -14991,7 +15058,7 @@ def _msig_one(code: str, day: str, b: list, A: list) -> dict:
         C = [x["close"] for x in bb]; H = [x["high"] for x in bb]; O = [x["open"] for x in bb]
         AA = histA + [amt * ratio]
         try:
-            g, k, _gi, y = _sig_compute(bb, C, H, O, AA, yeok_v=6, y2_a1=False, last_only=True)
+            g, k, _gi, y = _sig_compute(bb, C, H, O, AA, yeok_v=6, y2_a1=False, last_only=True, ao=True)
         except Exception:
             continue
         cur = {"g": bool(g), "k": bool(k), "y": bool(y)}
@@ -16499,6 +16566,9 @@ def global_signals_endpoint(symbol: str):
         return {"ok": False, "error": str(e)}
 
 
+GOM_AO_FROM = "2026-12-07"  # 🐻 곰발 A~O로 바뀐 날 — 이전 HTS 확정 곰발(예전 공식)은 차트에서 안 씀
+
+
 @app.get("/api/jm-signals")
 def jm_signals(code: str):
     """🐻 곰발 · ▲ 역배정초 날짜 목록 (차트에 점 찍기용)"""
@@ -16508,7 +16578,8 @@ def jm_signals(code: str):
         # 🟢 HTS 확정 날짜 (PC 조건검색 저장분) — 차트에서 진한 점, 한투 계산만 있는 날은 연한 점
         h = _hts_sig_map()
         mine = h["map"].get(code) or {"g": set(), "k": set(), "y": set()}
-        res.update({"hg": sorted(mine["g"]), "hk": sorted(mine["k"]), "hy": sorted(mine["y"]), "hts_from": h.get("from") or ""})
+        res.update({"hg": sorted(d for d in mine["g"] if d >= GOM_AO_FROM), "hk": sorted(mine["k"]), "hy": sorted(mine["y"]),
+                    "hts_from": h.get("from") or "", "hg_from": max(h.get("from") or "", GOM_AO_FROM)})
         return res
     except Exception as e:
         return {"ok": False, "error": str(e), "g": [], "y": []}
@@ -16618,7 +16689,7 @@ def _crab_pc_fast(d: dict, alive: bool) -> dict:
         for x in d.get(k, []) or []:
             member.setdefault(x["code"], set()).add(k)
     # 🦀 꽃게 · ▲ 역배정초도 시세 채우기 (2026-11-22 — 장 밖에선 PC 실시간 시세가 0이라 한투로)
-    need = [x["code"] for k in CRAB_KEYS + ("kkot", "yeok", "newvol") for kk in (k, f"{k}_removed") for x in d.get(kk, []) or []
+    need = [x["code"] for k in DT_KEYS for kk in (k, f"{k}_removed") for x in d.get(kk, []) or []
             if not x.get("pct") and not x.get("value_eok") and time.time() - _crab_fill_px.get(x["code"], (0, None))[0] > 300]
 
     def fill(codes):
@@ -16650,7 +16721,7 @@ def _crab_pc_fast(d: dict, alive: bool) -> dict:
 
     out = {"ok": True, "source": "pc", "fast": True, "at": str(d.get("at", ""))[11:19], "alive": alive, "names": d.get("names") or {},
            "note": "🖥 HTS 조건검색 + 키움 실시간 시세 그대로"}
-    for k in CRAB_KEYS + ("kkot", "yeok", "newvol"):  # 🦀 꽃게 · ▲ 역배정초 · 📊 신고거래량 = 📈 데이 트레이딩 오른쪽 칸 (2026-11-22)
+    for k in DT_KEYS:  # 📈 데이 트레이딩 오른쪽 칸 6개 (2026-12-07 JM)
         out[k] = rows(d.get(k, []), key=k)
         out[f"{k}_removed"] = rows(d.get(f"{k}_removed", []), True, key=k)
     return out
@@ -18297,23 +18368,23 @@ def _run_nxt_premarket():
         dn = sorted(rows, key=lambda x: x["pct"])[:3]
         link = lambda c: f"https://jm-tracker.vercel.app/stock-analysis?code={c}"
         lines = ([f"🌅 NXT 프리마켓 ({r.get('at', '')[:5]} 기준 · {len(rows)}종목)"] + ([f"📊 {mood}"] if mood else []) + ["▲ 강한 종목"]) if rows else \
-                ["🌅 NXT 프리마켓 — 오늘은 NXT 시세가 비어서 왔어요 (키움이 프리마켓 시세를 0으로 줌). 🦀 어제 꽃게만 보내요"]
-        gday, gitems = _gom_prev_day_items()  # 🦀 어제 꽃게 포착 (2026-11-22: 곰발 → 꽃게)
-        km = lambda c: " 🦀" if c in gitems else ""
+                ["🌅 NXT 프리마켓 — 오늘은 NXT 시세가 비어서 왔어요 (키움이 프리마켓 시세를 0으로 줌). 🐻 어제 곰발만 보내요"]
+        gday, gitems = _gom_prev_day_items()  # 🐻 어제 곰발 포착 (2026-12-07: 꽃게 → 곰발)
+        km = lambda c: " 🐻" if c in gitems else ""
         lines += [f"· {x.get('name') or x['code']}{km(x['code'])} {x['pct']:+.2f}% · {x['price']:,}원 · {x['volume']:,}주\n  🔗 {link(x['code'])}" for x in up if x["pct"] > 0]
         weak = [x for x in dn if x["pct"] < 0]
         if weak:
             lines.append("▼ 약한 종목")
             lines += [f"· {x.get('name') or x['code']}{km(x['code'])} {x['pct']:+.2f}%" for x in weak]
         if rows:
-            lines.append("※ 대형주 30 + 관심종목·검색기·52주 신고가 후보 · 🦀 = 어제 꽃게 (NXT 프리마켓은 거래가 적어 방향 참고용 — 매매는 KRX 정규장)")
+            lines.append("※ 대형주 30 + 관심종목·검색기·52주 신고가 후보 · 🐻 = 어제 곰발 (NXT 프리마켓은 거래가 적어 방향 참고용 — 매매는 KRX 정규장)")
         # 🦀 어제 꽃게 포착 종목 (2026-11-07 곰발 → 2026-11-22 꽃게) — 어제 정규장 종가 기준 · 거래대금+거래량 순
         info = dict(_nxt_gom_info["rows"]) if _nxt_gom_info.get("day") == day else {}
         snap = _gom_snap_load(gday) if gday else {}
         for c, v in snap.items():  # 🐾 어제 저녁에 저장한 값이 먼저 (2026-11-10)
             info[c] = {**info.get(c, {}), **{k: x for k, x in v.items() if x not in (None, "")}}
         if gitems:
-            lines.append(f"\n🦀 어제({gday[5:].replace('-', '/')}) 꽃게 포착 {len(gitems)}종목 (어제 정규장 종가 · 거래대금+거래량 순위)")
+            lines.append(f"\n🐻 어제({gday[5:].replace('-', '/')}) 곰발 포착 {len(gitems)}종목 (어제 정규장 종가 · 거래대금+거래량 순위)")
             # 🏆 2026-11-10 JM: 거래대금 순위 + 거래량 순위 → 두 순위 합이 작은 순
             ra = {c: i for i, c in enumerate(sorted(gitems, key=lambda c: -(info.get(c, {}).get("amount") or 0)), 1)}
             rv = {c: i for i, c in enumerate(sorted(gitems, key=lambda c: -(info.get(c, {}).get("volume") or 0)), 1)}
@@ -18336,13 +18407,13 @@ def _run_nxt_premarket():
                     lines.append(f"{i}. {nm} · {ftxt} · {ptxt}\n   🔗 {link(c)}")
             lines.append("※ 가격·등락률·거래대금 = 어제 정규장 마감(15:45 저장) · 외국인 = 어제 순매수(18:10 저장) · 흑자/적자 = 최근 분기 영업이익")
         else:
-            lines.append("\n🦀 어제 꽃게 포착 기록이 없어요 — 세력트래커가 어제 장중에 꽃게 목록을 못 올렸거나, 저장을 시작한 첫날이에요")
+            lines.append("\n🐻 어제 곰발 포착 기록이 없어요 — 세력트래커가 어제 장중에 곰발 목록을 못 올렸거나, 저장을 시작한 첫날이에요")
         if send_telegram("\n".join(lines)):
             _mark_brief_sent("nxt_premarket", day)
             if rows:
-                _alert_clock_state["nxt_status"] = f"{now_kst().strftime('%H:%M')} 보냄 · NXT {len(rows)}종목 · 🦀 꽃게 {len(gitems)}종목"
+                _alert_clock_state["nxt_status"] = f"{now_kst().strftime('%H:%M')} 보냄 · NXT {len(rows)}종목 · 🐻 곰발 {len(gitems)}종목"
             else:
-                _alert_clock_state["nxt_status"] += f" → 안내 + 🦀 꽃게 {len(gitems)}종목 보냄"
+                _alert_clock_state["nxt_status"] += f" → 안내 + 🐻 곰발 {len(gitems)}종목 보냄"
         else:
             _alert_clock_state["nxt_status"] = f"{now_kst().strftime('%H:%M')} 텔레그램 전송 실패 — 다음 확인 때 다시"
 
@@ -18455,7 +18526,7 @@ def _run_pc_off_alert():
         return
     ago = "오늘 아직 신호 없음" if not last else f"{int((time.time() - last) / 60)}분째 신호 없음"
     send_telegram(f"🚨 PC(세력트래커) 꺼진 것 같아요 ({ago})\n"
-                  f"🦀 꽃게 검색기 · 🏦 키움 창구별 · 💰 창구 평단이 멈춰요\n"
+                  f"🐻 곰발 등 데이 트레이딩 검색기 · 🏦 키움 창구별 · 💰 창구 평단이 멈춰요\n"
                   f"→ 원격으로 PC 확인 후 세력트래커.bat 다시 실행\n(오늘은 이 알림 한 번만 보내요)")
     _mark_brief_sent("pc_off_alert", day)
 
