@@ -16729,6 +16729,11 @@ def _crab_pc_fast(d: dict, alive: bool) -> dict:
         out["names"] = {**out.get("names", {}), "small": "작은곰발"}
     except Exception as e:
         print(f"[small_gom] 실패: {e}")
+    for k in ("big", "small", "fire"):  # 🎯 곰발 가격선 붙이기 (계산은 작은곰발 스캔이 1분마다)
+        for r in out.get(k) or []:
+            hit = _gom_lv.get(r.get("code"))
+            if hit and time.time() - hit[0] < 600:
+                r["lv"] = hit[1]
     return out
 
 
@@ -16744,7 +16749,7 @@ def _small_daily(code: str) -> list:
     if hit and time.time() - hit[0] < 900:
         return hit[1]
     end = now_kst().strftime("%Y-%m-%d")
-    start = (now_kst() - timedelta(days=150)).strftime("%Y-%m-%d")
+    start = (now_kst() - timedelta(days=420)).strftime("%Y-%m-%d")
     b = _regular_daily(code, start, end, cache=True).get("candles") or []
     try:
         b, _kw = _kiwoom_overlay(code, b)
@@ -16754,6 +16759,165 @@ def _small_daily(code: str) -> list:
     if len(_small_daily_cache) > 3000:
         _small_daily_cache.clear()
     return b
+
+
+def _with_today_bar(b: list, q: dict, now=None) -> list:
+    """일봉 끝에 오늘 봉(현재가)을 붙이거나 바꿈 — 평일 09:00 이후만"""
+    now = now or now_kst()
+    day = now.strftime("%Y-%m-%d")
+    if q.get("price") and now.weekday() < 5 and now.strftime("%H:%M") >= "09:00":
+        bar = {"date": day, "open": q.get("open") or q["price"], "high": q.get("high") or q["price"],
+               "low": q.get("low") or q["price"], "close": q["price"], "volume": q.get("volume") or 0,
+               "amount": (q.get("value_eok") or 0) * 1e8}
+        if b and b[-1]["date"] == day:
+            b[-1] = bar
+        elif b and b[-1]["date"] < day:
+            b.append(bar)
+    return b
+
+
+# 🎯 곰발 매수 가격선 (2026-12-07 JM) — 기준봉 ~ 오늘 일봉 세평(대표가격 (고+저+종)/3 · 거래량 가중)
+#   기준봉 = ⭐ 곰발 패턴(거래대금 기준봉 → 음봉 2~3개 → 양봉 5이평 돌파)이면 그 기준봉, 아니면 26봉 안 거래대금 최대 봉
+#   🟢 기준선 = 세평 · 🔵 지지1 = 세평 −1σ · 🔴 손절 = 지지1 −3% · 🔥 거래량 전일 1.5배 · ⚠️ 윗꼬리 5% 이상
+_gom_lv: dict = {}  # code → (시각, 결과)
+
+
+def _automap_last(b: list, look: int = 250, rise: float = 10, tol: float = 2) -> int:
+    """🤖 자동 매핑 마지막 기준봉 (사이트 lib/jmSignals.ts autoMapBars와 같은 로직)
+    ① 최근 20·60 역배열 구간의 최저 음봉 → ② 바닥에서 +10% 뒤 세평 +2% 안까지 눌림 → 종가가 직전 고점 돌파 = 그 눌림 최저 봉"""
+    n = len(b)
+    c = [x["close"] for x in b]
+    def sma(k):
+        out, s_ = [None] * n, 0.0
+        for i in range(n):
+            s_ += c[i]
+            if i >= k:
+                s_ -= c[i - k]
+            if i >= k - 1:
+                out[i] = s_ / k
+        return out
+    m20, m60 = sma(20), sma(60)
+    rev = lambda i: m20[i] is not None and m60[i] is not None and m20[i] < m60[i]
+    bear = lambda i: b[i]["close"] < (b[i].get("open") or b[i]["close"] + 1)
+    a0, r = -1, -1
+    for i in range(n - 1, -1, -1):
+        if rev(i):
+            r = i
+            break
+    if r >= 0:
+        s0 = r
+        while s0 - 1 >= 0 and rev(s0 - 1):
+            s0 -= 1
+        for i in range(s0, r + 1):
+            if bear(i) and (a0 < 0 or b[i]["low"] < b[a0]["low"]):
+                a0 = i
+    if a0 < 0:
+        a0 = max(0, n - look)
+        for i in range(a0, n):
+            if b[i]["low"] < b[a0]["low"]:
+                a0 = i
+    anchors = [a0]
+    cv = ca = 0.0
+    sh, ep = b[a0]["high"], -1
+    for t in range(a0, n):
+        x = b[t]
+        v = x.get("volume") or 0
+        cv += v
+        ca += (x["high"] + x["low"] + x["close"]) / 3 * v
+        w = ca / cv if cv > 0 else x["close"]
+        a = anchors[-1]
+        if ep < 0:
+            sh = max(sh, x["high"])
+            if t >= a + 3 and sh >= b[a]["low"] * (1 + rise / 100) and x["low"] <= w * (1 + tol / 100):
+                ep = t
+        else:
+            if x["low"] < b[ep]["low"]:
+                ep = t
+            if x["close"] > sh:
+                anchors.append(ep)
+                cv = ca = sh = 0.0
+                for u in range(ep, t + 1):
+                    vu = b[u].get("volume") or 0
+                    cv += vu
+                    ca += (b[u]["high"] + b[u]["low"] + b[u]["close"]) / 3 * vu
+                    sh = max(sh, b[u]["high"])
+                ep = -1
+    return anchors[-1]
+
+
+def _gom_levels_from(b: list):
+    """🎯 곰발 매수 가격선 — 세평 시작점 (2026-12-07 JM 기준)
+    ③ 최근 26봉 안 거래대금 기준봉(⭐ 곰발 포함)이 자동 매핑 마지막 기준봉보다 뒤면 → 상승 시작점부터
+       · 이평 밀집(5·20·60 간격 5% 이내) = 기준봉 전날 · 이평 과열(벌어짐) = 5이평이 하락하다 돌아선 봉
+    ①② 아니면 → 자동 매핑 마지막 기준봉 (역배열 최저점 → 세평 터치·지지1 지지 후 돌파한 눌림 저점)"""
+    n = len(b)
+    if n < 30:
+        return None
+    O = [x["open"] for x in b]; H = [x["high"] for x in b]; L = [x["low"] for x in b]; C = [x["close"] for x in b]
+    V = [x.get("volume") or 0 for x in b]
+    A = [(x.get("amount") or 0) or x["close"] * (x.get("volume") or 0) for x in b]
+    t = n - 1
+    def ma(k, i):
+        return sum(C[i - k + 1:i + 1]) / k if i >= k - 1 else None
+    def is_kb(k):
+        return k >= 1 and A[k] >= 5e10 and H[k] >= C[k - 1] * 1.15 and H[k] >= L[k] * 1.15 and C[k] >= O[k] * 1.09
+    star = False
+    if t >= 6 and C[t] > O[t] and ma(5, t) and C[t] > ma(5, t) and C[t - 1] <= ma(5, t - 1):
+        for N in (2, 3):
+            k = t - N - 1
+            if k >= 1 and is_kb(k) and all(C[j] < O[j] for j in range(k + 1, t)):
+                star = True
+                break
+    kb = next((k for k in range(t, max(0, t - 25) - 1, -1) if is_kb(k)), -1)  # 최근 거래대금 기준봉
+    try:
+        am = _automap_last(b)
+    except Exception:
+        am = max(0, t - 25)
+    if kb >= 1 and kb >= am:
+        p = kb - 1
+        m5, m20, m60 = ma(5, p), ma(20, p), ma(60, p)
+        vals = [x for x in (m5, m20, m60) if x]
+        dense = len(vals) >= 2 and (max(vals) - min(vals)) / min(vals) <= 0.05
+        start, rule = p, "밀집 · 기준봉 전날"
+        if not dense:
+            rule = "과열 · 5이평 전환"
+            # 5이평이 하락하다 돌아선 봉 = 기준봉 앞 10봉 ~ 뒤 3봉 중 5이평이 가장 낮은 봉 (기준봉 이후면 기준봉 전날)
+            rng = [j for j in range(max(5, kb - 10), min(t, kb + 3) + 1) if ma(5, j)]
+            if rng:
+                start = min(min(rng, key=lambda j: ma(5, j)), kb - 1)
+    else:
+        start, rule = am, "자동 매핑"
+    tp = [(H[i] + L[i] + C[i]) / 3 for i in range(start, t + 1)]
+    w = V[start:t + 1]
+    sw = sum(w)
+    if sw <= 0:
+        return None
+    vw = sum(p_ * q for p_, q in zip(tp, w)) / sw
+    sd = max(0.0, sum(p_ * p_ * q for p_, q in zip(tp, w)) / sw - vw * vw) ** 0.5
+    s1 = vw - sd
+    return {"day": b[t]["date"], "base": b[start]["date"], "rule": rule,
+            "kb": b[kb]["date"] if kb >= 0 else "", "base_eok": round(A[kb] / 1e8) if kb >= 0 else 0,
+            "star": star, "fire": bool(V[t - 1] and V[t] >= V[t - 1] * 1.5),
+            "warn": bool(H[t] >= max(O[t], C[t]) * 1.05),
+            "vw": round(vw, 1), "s1": round(s1, 1), "stop": round(s1 * 0.97, 1), "close": C[t]}
+
+
+@app.get("/api/gom-levels")
+def gom_levels(code: str):
+    """🎯 곰발 매수 가격선 — 🟢 기준선 · 🔵 지지1 · 🔴 손절 + ⭐ 패턴 · 🔥 거래량 · ⚠️ 윗꼬리"""
+    code = (code or "").strip()[:6]
+    hit = _gom_lv.get(code)
+    if hit and time.time() - hit[0] < 120:
+        return {"ok": True, **hit[1]}
+    try:
+        b = _with_today_bar([dict(x) for x in _small_daily(code)], _kis_quote(code))
+        lv = _gom_levels_from(b)
+        if not lv:
+            return {"ok": False, "error": "일봉이 부족해요"}
+        _gom_lv[code] = (time.time(), lv)
+        return {"ok": True, **lv}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 def _small_gom_scan():
@@ -16789,16 +16953,14 @@ def _small_gom_scan():
             if not re.fullmatch(r"\d{6}", code or ""):
                 continue
             try:
-                b = [dict(x) for x in _small_daily(code)]
                 q = _kis_quote(code)
-                if q.get("price") and now.weekday() < 5 and now.strftime("%H:%M") >= "09:00":
-                    bar = {"date": day, "open": q.get("open") or q["price"], "high": q.get("high") or q["price"],
-                           "low": q.get("low") or q["price"], "close": q["price"], "volume": q.get("volume") or 0,
-                           "amount": (q.get("value_eok") or 0) * 1e8}
-                    if b and b[-1]["date"] == day:
-                        b[-1] = bar
-                    elif b and b[-1]["date"] < day:
-                        b.append(bar)
+                b = _with_today_bar([dict(x) for x in _small_daily(code)], q, now)
+                try:  # 🎯 곰발 매수 가격선도 같이 (2026-12-07)
+                    lv = _gom_levels_from(b)
+                    if lv:
+                        _gom_lv[code] = (time.time(), lv)
+                except Exception:
+                    pass
                 if len(b) < 45:
                     continue
                 C = [x["close"] for x in b]; H = [x["high"] for x in b]; O = [x["open"] for x in b]
