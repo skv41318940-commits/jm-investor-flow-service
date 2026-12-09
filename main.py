@@ -20057,42 +20057,6 @@ def sabu_gom_test():
 
 @app.get("/api/sabu-gom/live")
 def sabu_gom_live():
-    """🐾 '사부님 곰발 수집' 화면용 — 지금 사부님 곰발바닥 그대로 + 우리가 기록한 편입·이탈 시각 (화면 열 때도 기록됨)"""
-    day = now_kst().strftime("%Y-%m-%d")
-    out = {"ok": False, "day": day, "stocks": [], "src_at": None, "active": 0, "total": 0, "err": None}
-    try:
-        r = requests.get(SABU_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0 (JM personal research)"})
-        j = r.json()
-        stocks = j.get("stocks") or []
-        out.update({"ok": bool(stocks), "src_at": j.get("updated_at"), "active": j.get("active_count") or 0,
-                    "total": j.get("count") or len(stocks), "condition": j.get("condition_name"),
-                    "stocks": [{"code": s.get("code"), "name": s.get("name"), "price": s.get("price"),
-                                "rate": s.get("rate"), "tv": s.get("trading_value"), "exited": bool(s.get("is_exited")),
-                                "first": s.get("first_captured_at")} for s in stocks]})
-        if not stocks:
-            out["err"] = f"HTTP {r.status_code} · 종목 0개 · {r.text[:200]}"
-        else:
-            n = now_kst()
-            if n.weekday() < 5 and "08:58" <= n.strftime("%H:%M") <= "20:05":
-                _sabu_ingest(j)  # 화면 볼 때도 기록
-    except Exception as e:
-        out["err"] = str(e)[:200]
-    ev = {}
-    try:
-        for x in (supabase.table("sabu_gom_log").select("hms,code,ev").eq("day", day).order("id").limit(5000)
-                  .execute().data or []):
-            ev.setdefault(x["code"], []).append(f'{x["hms"][:5]} {"잡힘" if x["ev"] == "first" else ("편입" if x["ev"] == "in" else "이탈")}')
-    except Exception:
-        pass
-    out["events"] = ev
-    out["event_n"] = sum(len(v) for v in ev.values())
-    out["collector"] = {"last": datetime.fromtimestamp(_sabu["at"], KST).strftime("%H:%M:%S") if _sabu["at"] else None,
-                        "n": _sabu["n"], "err": _sabu.get("err"), "raw": _sabu.get("raw")}
-    return out
-
-
-@app.get("/api/sabu-gom/live")
-def sabu_gom_live():
     """🐾 '사부님 곰발 수집' 화면용 — 가장 최근 받은 사부님 곰발바닥 + 오늘 편입·이탈 기록"""
     day = now_kst().strftime("%Y-%m-%d")
     ev = []
