@@ -2875,7 +2875,7 @@ async def _start_ws_worker():
     threading.Thread(target=_mq_loop, daemon=True).start()  # ⚡ 매크로 미리 받기
     threading.Thread(target=_daytrade_touch_loop, daemon=True).start()  # 🎯 당일매매 세력평단 터치 (1분마다)
     threading.Thread(target=_alert_clock_loop, daemon=True).start()  # ⏰ 정시 알림 시계 (15초)
-    threading.Thread(target=_sabu_poll_loop, daemon=True).start()  # 🐾 사부님 곰발바닥 편입·이탈 기록 (1분)
+    # threading.Thread(target=_sabu_poll_loop, ...)  🐾 끔 (2026-12-09): 회원 전용이라 서버에서 읽으면 "blinded" → JM 크롬 확장(Tampermonkey)이 보내 줌
     # 해외주식 실시간 체결 수집은 사용 안 함 (2026-10-08 사용자 요청) — 한투가 appkey당 실시간 연결을
     # 1개만 허용해서, 해외 연결이 켜져 있으면 국내 실시간 체결이 "ALREADY IN USE appkey"로 막힘.
     # 다시 쓰려면 Render 환경변수 OVERSEAS_WS_ENABLED=1 을 추가하면 됨 (국내장 시간엔 자동으로 양보함).
@@ -19964,6 +19964,7 @@ def _sabu_poll_loop():
             n = now_kst()
             if n.weekday() < 5 and "08:58" <= n.strftime("%H:%M") <= "20:05":
                 r = requests.get(SABU_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0 (JM personal research)"})
+                _sabu["raw"] = f"HTTP {r.status_code} · {r.text[:300]}"
                 if r.ok:
                     _sabu_ingest(r.json())
                 else:
@@ -19975,6 +19976,12 @@ def _sabu_poll_loop():
 
 def _sabu_ingest(payload: dict):
     now = now_kst()
+    if payload.get("status") == "blinded" or payload.get("is_guest"):
+        _sabu.update({"at": time.time(), "err": "OPEN BOOK 로그인 안 됨 (회원 전용 — 크롬에서 로그인 확인)"})
+        return {"ok": False, "error": "blinded"}
+    _sabu["err"] = None
+    _sabu["snap"] = {"updated_at": payload.get("updated_at"), "count": payload.get("count"),
+                     "active_count": payload.get("active_count"), "stocks": payload.get("stocks") or []}
     day = now.strftime("%Y-%m-%d")
     if _sabu["day"] != day or not _sabu["loaded"]:
         _sabu_load_today(day)
@@ -20023,5 +20030,93 @@ def sabu_gom_status(day: str = ""):
         return {"ok": False, "error": str(e)[:200]}
     last = datetime.fromtimestamp(_sabu["at"], KST).strftime("%H:%M:%S") if _sabu["at"] else None
     return {"ok": True, "day": day, "마지막 수신": last, "사부님 서버 시각": _sabu["src_at"], "받은 횟수": _sabu["n"],
-            "오류": _sabu.get("err"), "편입 중": sum(1 for v in _sabu["state"].values() if v["active"]) if _sabu["day"] == day else None,
+            "오류": _sabu.get("err"), "받은 내용(앞부분)": _sabu.get("raw"), "편입 중": sum(1 for v in _sabu["state"].values() if v["active"]) if _sabu["day"] == day else None,
             "이벤트 수": len(ev), "이벤트": [f'{r["hms"]} {r["ev"]} {r["name"]} {r["rate"]}%' for r in ev]}
+
+
+@app.get("/api/sabu-gom/test")
+def sabu_gom_test():
+    """🧪 JM이 직접 눌러서 확인 — 지금 이 순간 서버가 사부님 곰발바닥을 받아 오는지 (저장은 안 함)"""
+    t0 = time.time()
+    try:
+        r = requests.get(SABU_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0 (JM personal research)"})
+    except Exception as e:
+        return {"ok": False, "결과": "❌ 접속 실패", "오류": str(e)[:200]}
+    out = {"HTTP": r.status_code, "걸린초": round(time.time() - t0, 1), "확인 시각": now_kst().strftime("%H:%M:%S")}
+    try:
+        j = r.json()
+    except Exception:
+        return {**out, "ok": False, "결과": "❌ JSON 아님", "받은 내용(앞부분)": r.text[:300]}
+    stocks = j.get("stocks") or []
+    ok = bool(stocks)
+    return {**out, "ok": ok, "결과": f"✅ {len(stocks)}종목 받음" if ok else "❌ 종목 0개",
+            "사부님 서버 시각": j.get("updated_at"), "편입 중": j.get("active_count"), "전체": j.get("count"),
+            "앞 5종목": [f'{s.get("name")}{" (회)" if s.get("is_exited") else ""}' for s in stocks[:5]],
+            "받은 내용(앞부분)": None if ok else r.text[:300]}
+
+
+@app.get("/api/sabu-gom/live")
+def sabu_gom_live():
+    """🐾 '사부님 곰발 수집' 화면용 — 지금 사부님 곰발바닥 그대로 + 우리가 기록한 편입·이탈 시각 (화면 열 때도 기록됨)"""
+    day = now_kst().strftime("%Y-%m-%d")
+    out = {"ok": False, "day": day, "stocks": [], "src_at": None, "active": 0, "total": 0, "err": None}
+    try:
+        r = requests.get(SABU_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0 (JM personal research)"})
+        j = r.json()
+        stocks = j.get("stocks") or []
+        out.update({"ok": bool(stocks), "src_at": j.get("updated_at"), "active": j.get("active_count") or 0,
+                    "total": j.get("count") or len(stocks), "condition": j.get("condition_name"),
+                    "stocks": [{"code": s.get("code"), "name": s.get("name"), "price": s.get("price"),
+                                "rate": s.get("rate"), "tv": s.get("trading_value"), "exited": bool(s.get("is_exited")),
+                                "first": s.get("first_captured_at")} for s in stocks]})
+        if not stocks:
+            out["err"] = f"HTTP {r.status_code} · 종목 0개 · {r.text[:200]}"
+        else:
+            n = now_kst()
+            if n.weekday() < 5 and "08:58" <= n.strftime("%H:%M") <= "20:05":
+                _sabu_ingest(j)  # 화면 볼 때도 기록
+    except Exception as e:
+        out["err"] = str(e)[:200]
+    ev = {}
+    try:
+        for x in (supabase.table("sabu_gom_log").select("hms,code,ev").eq("day", day).order("id").limit(5000)
+                  .execute().data or []):
+            ev.setdefault(x["code"], []).append(f'{x["hms"][:5]} {"잡힘" if x["ev"] == "first" else ("편입" if x["ev"] == "in" else "이탈")}')
+    except Exception:
+        pass
+    out["events"] = ev
+    out["event_n"] = sum(len(v) for v in ev.values())
+    out["collector"] = {"last": datetime.fromtimestamp(_sabu["at"], KST).strftime("%H:%M:%S") if _sabu["at"] else None,
+                        "n": _sabu["n"], "err": _sabu.get("err"), "raw": _sabu.get("raw")}
+    return out
+
+
+@app.get("/api/sabu-gom/live")
+def sabu_gom_live():
+    """🐾 '사부님 곰발 수집' 화면용 — 가장 최근 받은 사부님 곰발바닥 + 오늘 편입·이탈 기록"""
+    day = now_kst().strftime("%Y-%m-%d")
+    ev = []
+    try:
+        ev = (supabase.table("sabu_gom_log").select("hms,code,name,ev,price,rate").eq("day", day).order("id")
+              .limit(5000).execute().data or [])
+    except Exception:
+        pass
+    last = {}
+    flips = {}
+    for r in ev:
+        last[r["code"]] = (r["ev"], r["hms"])
+        if r["ev"] in ("in", "out"):
+            flips[r["code"]] = flips.get(r["code"], 0) + 1
+    snap = _sabu.get("snap") or {}
+    rows = []
+    for s in snap.get("stocks") or []:
+        c = s.get("code")
+        le = last.get(c)
+        rows.append({"code": c, "name": s.get("name"), "price": s.get("price"), "rate": s.get("rate"),
+                     "tv": s.get("trading_value"), "active": not s.get("is_exited"), "first": s.get("first_captured_at"),
+                     "last_ev": le[0] if le else None, "last_hms": le[1] if le else None, "flips": flips.get(c, 0)})
+    age = round(time.time() - _sabu["at"]) if _sabu["at"] else None
+    return {"ok": True, "day": day, "src_at": snap.get("updated_at"), "age_sec": age, "err": _sabu.get("err"),
+            "count": snap.get("count"), "active_count": snap.get("active_count"), "rows": rows,
+            "events": [{"hms": r["hms"], "ev": r["ev"], "name": r["name"], "rate": r["rate"], "price": r["price"]}
+                       for r in ev if r["ev"] in ("in", "out")][-300:]}
