@@ -20015,6 +20015,7 @@ def _sabu_ingest(payload: dict):
             print(f"[sabu_gom] 저장 실패: {e}")
             return {"ok": False, "error": str(e)[:200]}
     _sabu.update({"at": time.time(), "src_at": src_at, "n": _sabu["n"] + 1})
+    _sabu_close_save(day, src_at, payload.get("stocks") or [])
     return {"ok": True, "saved": len(rows), "active": sum(1 for v in st.values() if v["active"]), "total": len(st)}
 
 
@@ -20084,3 +20085,90 @@ def sabu_gom_live():
             "count": snap.get("count"), "active_count": snap.get("active_count"), "rows": rows,
             "events": [{"hms": r["hms"], "ev": r["ev"], "name": r["name"], "rate": r["rate"], "price": r["price"]}
                        for r in ev if r["ev"] in ("in", "out")][-300:]}
+
+
+# 📅 사부님 곰발 장마감(15:30) 자동 저장 + 날짜별 성과검증 (2026-12-09 JM)
+_sabu_closed: set = set()  # 이미 저장한 날짜
+
+
+def _sabu_close_save(day: str, src_at: str, stocks: list):
+    """15:30 이후 처음 들어온 곰발바닥 = 장마감 기준 → sabu_gom_daily에 하루 1번 저장"""
+    hms = src_at[11:19] if len(src_at) >= 19 else now_kst().strftime("%H:%M:%S")
+    if day in _sabu_closed or hms < "15:30:00" or not stocks:
+        return
+    try:
+        ex = supabase.table("sabu_gom_daily").select("code").eq("day", day).eq("kind", "close").limit(1).execute().data
+        if ex:
+            _sabu_closed.add(day)
+            return
+        rows = [{"day": day, "kind": "close", "code": s.get("code"), "name": s.get("name"), "white": not s.get("is_exited"),
+                 "price": s.get("price"), "rate": s.get("rate"), "tv": int(s.get("trading_value") or 0),
+                 "first_at": s.get("first_captured_at"), "src_at": src_at} for s in stocks if s.get("code")]
+        supabase.table("sabu_gom_daily").upsert(rows, on_conflict="day,kind,code").execute()
+        _sabu_closed.add(day)
+        print(f"[sabu_gom] 📅 {day} 장마감 저장 {len(rows)}종목 (흰 {sum(1 for r in rows if r['white'])}) · {hms}")
+    except Exception as e:
+        print(f"[sabu_gom] 장마감 저장 실패: {e}")
+
+
+@app.get("/api/sabu-gom/days")
+def sabu_gom_days():
+    """📅 저장된 날짜 목록 (최근 120일)"""
+    try:
+        rows = (supabase.table("sabu_gom_daily").select("day,white").eq("kind", "close").order("day", desc=True)
+                .limit(20000).execute().data or [])
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200], "days": []}
+    agg = {}
+    for r in rows:
+        a = agg.setdefault(str(r["day"]), [0, 0])
+        a[0] += 1
+        a[1] += 1 if r["white"] else 0
+    return {"ok": True, "days": [{"day": d, "total": v[0], "white": v[1]} for d, v in sorted(agg.items(), reverse=True)][:120]}
+
+
+_sabu_perf_cache: dict = {}
+
+
+@app.get("/api/sabu-gom/day")
+def sabu_gom_day(day: str):
+    """📊 그날 장마감 곰발 + 성과검증 (다음날 시가·고가·종가, 5일 최고·최저 — 15:30 종가 대비 %)"""
+    try:
+        rows = (supabase.table("sabu_gom_daily").select("*").eq("day", day).eq("kind", "close").limit(500)
+                .execute().data or [])
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200], "rows": []}
+    end = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=14)).strftime("%Y-%m-%d")
+    out = []
+    for r in rows:
+        base = float(r.get("price") or 0)
+        perf = {}
+        key = (r["code"], day, now_kst().strftime("%Y-%m-%d %H"))
+        try:
+            bars = _sabu_perf_cache.get(key)
+            if bars is None:
+                bars = [b for b in (_regular_daily(r["code"], day, end, cache=True).get("candles") or []) if b["date"] > day]
+                _sabu_perf_cache[key] = bars
+                if len(_sabu_perf_cache) > 5000:
+                    _sabu_perf_cache.clear()
+            pct = lambda x: round((x / base - 1) * 100, 2) if base and x else None
+            if bars:
+                b1 = bars[0]
+                perf = {"d1_open": pct(b1["open"]), "d1_high": pct(b1["high"]), "d1_low": pct(b1["low"]),
+                        "d1_close": pct(b1["close"]), "n": len(bars[:5])}
+                b5 = bars[:5]
+                perf["d5_high"] = pct(max(b["high"] for b in b5))
+                perf["d5_low"] = pct(min(b["low"] for b in b5))
+        except Exception:
+            pass
+        out.append({"code": r["code"], "name": r.get("name"), "white": r.get("white"), "price": r.get("price"),
+                    "rate": r.get("rate"), "tv": r.get("tv"), "first": r.get("first_at"), **perf})
+
+    def avg(k, white_only=True):
+        v = [x[k] for x in out if x.get(k) is not None and (x["white"] or not white_only)]
+        return round(sum(v) / len(v), 2) if v else None
+    summary = {k: avg(k) for k in ("d1_open", "d1_high", "d1_close", "d5_high", "d5_low")}
+    win = [x for x in out if x["white"] and x.get("d1_high") is not None]
+    summary["d1_high_3pct_win"] = f'{sum(1 for x in win if x["d1_high"] >= 3)}/{len(win)}' if win else None
+    out.sort(key=lambda x: (not x["white"], -(x.get("rate") or 0)))
+    return {"ok": True, "day": day, "rows": out, "summary_white": summary}
