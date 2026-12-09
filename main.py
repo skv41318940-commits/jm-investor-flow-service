@@ -2875,6 +2875,7 @@ async def _start_ws_worker():
     threading.Thread(target=_mq_loop, daemon=True).start()  # ⚡ 매크로 미리 받기
     threading.Thread(target=_daytrade_touch_loop, daemon=True).start()  # 🎯 당일매매 세력평단 터치 (1분마다)
     threading.Thread(target=_alert_clock_loop, daemon=True).start()  # ⏰ 정시 알림 시계 (15초)
+    threading.Thread(target=_sabu_poll_loop, daemon=True).start()  # 🐾 사부님 곰발바닥 편입·이탈 기록 (1분)
     # 해외주식 실시간 체결 수집은 사용 안 함 (2026-10-08 사용자 요청) — 한투가 appkey당 실시간 연결을
     # 1개만 허용해서, 해외 연결이 켜져 있으면 국내 실시간 체결이 "ALREADY IN USE appkey"로 막힘.
     # 다시 쓰려면 Render 환경변수 OVERSEAS_WS_ENABLED=1 을 추가하면 됨 (국내장 시간엔 자동으로 양보함).
@@ -19922,3 +19923,105 @@ try:
     pedia_routine.setup(app, supabase, now_kst)
 except Exception as _pedia_err:
     print(f"[pedia_routine] 불러오기 실패 — 주식 기능은 그대로 작동: {_pedia_err}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 🐾 사부님 곰발바닥 실시간 기록 (2026-12-09 JM) — OPEN BOOK 화면(JM 로그인 브라우저)이 1분마다 보내 줌
+#   편입(in) · 이탈(out) · 그날 처음 잡힘(first) 순간을 Supabase sabu_gom_log에 저장 → 흰/회 가르는 선 역설계용
+#   ⚠️ 사부님 교육 자료 — JM 전용. 공개 페이지·사이트 문구에 쓰지 않기
+# ══════════════════════════════════════════════════════════════════════════
+_sabu = {"day": "", "state": {}, "at": 0.0, "src_at": "", "n": 0, "loaded": False}
+
+
+def _sabu_load_today(day: str):
+    """서버 재시작 후 오늘 마지막 상태 복원"""
+    st = {}
+    try:
+        rows = (supabase.table("sabu_gom_log").select("code,name,ev,hms").eq("day", day).order("id").limit(5000)
+                .execute().data or [])
+        for r in rows:
+            if r["ev"] in ("first", "in"):
+                st[r["code"]] = {"name": r.get("name"), "active": True}
+            if r["ev"] == "out":
+                st[r["code"]] = {"name": r.get("name"), "active": False}
+    except Exception as e:
+        print(f"[sabu_gom] 복원 실패: {e}")
+    _sabu.update({"day": day, "state": st, "loaded": True})
+
+
+@app.post("/api/sabu-gom/snap")
+def sabu_gom_snap(payload: dict):
+    return _sabu_ingest(payload)
+
+
+SABU_URL = "https://openbookpro.kr/api/day-trading/condition-search/gombal"
+
+
+def _sabu_poll_loop():
+    """🐾 평일 08:58~20:05 1분마다 사부님 곰발바닥 상태를 읽어서 편입·이탈 기록 (JM 회원 화면 새로고침과 같은 1분 간격)"""
+    while True:
+        try:
+            n = now_kst()
+            if n.weekday() < 5 and "08:58" <= n.strftime("%H:%M") <= "20:05":
+                r = requests.get(SABU_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0 (JM personal research)"})
+                if r.ok:
+                    _sabu_ingest(r.json())
+                else:
+                    _sabu["err"] = f"HTTP {r.status_code}"
+        except Exception as e:
+            _sabu["err"] = str(e)[:150]
+        time.sleep(60)
+
+
+def _sabu_ingest(payload: dict):
+    now = now_kst()
+    day = now.strftime("%Y-%m-%d")
+    if _sabu["day"] != day or not _sabu["loaded"]:
+        _sabu_load_today(day)
+    src_at = str(payload.get("updated_at") or "")
+    hms = src_at[11:19] if len(src_at) >= 19 else now.strftime("%H:%M:%S")
+    if src_at[:10] and src_at[:10] != day:  # 어제 자료(장 시작 전)면 저장 안 함
+        _sabu.update({"at": time.time(), "src_at": src_at})
+        return {"ok": True, "skip": "다른 날짜 자료", "src_at": src_at}
+    st = _sabu["state"]
+    rows = []
+    for s in payload.get("stocks") or []:
+        c = str(s.get("code") or "").strip()
+        if not c:
+            continue
+        active = not bool(s.get("is_exited"))
+        base = {"day": day, "code": c, "name": s.get("name"), "price": s.get("price"), "rate": s.get("rate"),
+                "tv": int(s.get("trading_value") or 0), "src_at": src_at}
+        old = st.get(c)
+        if old is None:
+            rows.append({**base, "hms": str(s.get("first_captured_at") or hms), "ev": "first"})
+            if not active:
+                rows.append({**base, "hms": hms, "ev": "out"})
+        elif old["active"] != active:
+            rows.append({**base, "hms": hms, "ev": "in" if active else "out"})
+        st[c] = {"name": s.get("name"), "active": active}
+    if rows:
+        try:
+            for i in range(0, len(rows), 500):
+                supabase.table("sabu_gom_log").insert(rows[i:i + 500]).execute()
+        except Exception as e:
+            print(f"[sabu_gom] 저장 실패: {e}")
+            return {"ok": False, "error": str(e)[:200]}
+    _sabu.update({"at": time.time(), "src_at": src_at, "n": _sabu["n"] + 1})
+    return {"ok": True, "saved": len(rows), "active": sum(1 for v in st.values() if v["active"]), "total": len(st)}
+
+
+@app.get("/api/sabu-gom/status")
+def sabu_gom_status(day: str = ""):
+    """기록이 잘 들어오는지 확인 + 그날 편입·이탈 기록"""
+    day = day or now_kst().strftime("%Y-%m-%d")
+    ev = []
+    try:
+        ev = (supabase.table("sabu_gom_log").select("hms,code,name,ev,price,rate").eq("day", day).order("id")
+              .limit(5000).execute().data or [])
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    last = datetime.fromtimestamp(_sabu["at"], KST).strftime("%H:%M:%S") if _sabu["at"] else None
+    return {"ok": True, "day": day, "마지막 수신": last, "사부님 서버 시각": _sabu["src_at"], "받은 횟수": _sabu["n"],
+            "오류": _sabu.get("err"), "편입 중": sum(1 for v in _sabu["state"].values() if v["active"]) if _sabu["day"] == day else None,
+            "이벤트 수": len(ev), "이벤트": [f'{r["hms"]} {r["ev"]} {r["name"]} {r["rate"]}%' for r in ev]}
