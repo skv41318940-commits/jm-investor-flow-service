@@ -2843,7 +2843,7 @@ def _alert_clock_loop():
     _alert_clock_state["started"] = now_kst().strftime("%m-%d %H:%M:%S")
     # 🌅 NXT를 맨 앞에 — 다른 브리핑 만드느라 늦어지지 않게
     fns = (("nxt", _run_nxt_premarket), ("briefs", _run_telegram_briefs), ("us", _run_us_briefs),
-           ("health_close", _ensure_close_check_sent_today), ("health", _ensure_health_report_sent_today),
+           ("health_pre", _ensure_pre_check_sent_today), ("health_close", _ensure_close_check_sent_today), ("health", _ensure_health_report_sent_today),
            ("jm_report", _run_report_digest))
     while True:
         if now_kst().weekday() >= 5:  # 🛑 주말엔 알림 시계 쉼 (토요일 00:00 미국 개장·일요일 22:25 미국 장전 포함)
@@ -5877,6 +5877,43 @@ def _extra_checks(rep: dict, with_hts: bool = True) -> dict:
                           "ok": not bad, "hint": "Render 로그 확인"})
     rep["ok"] = all(c["ok"] for c in rep["checks"])
     return rep
+
+
+def _ensure_pre_check_sent_today():
+    """🌅 08:20 장전 점검 (2026-12-11 JM) — 세력트래커 · Claude 앱 · 크롬(OPEN BOOK 수집) · 조건식 → JM 전용"""
+    now = now_kst()
+    today = now.strftime("%Y-%m-%d")
+    if now.weekday() >= 5 or not ((8, 20) <= (now.hour, now.minute) < (8, 50)):
+        return
+    if _brief_already_sent("health_pre", today):
+        return
+    _mark_brief_sent("health_pre", today)
+    d = _crab_pc.get("data") or {}
+    crab_age = time.time() - (_crab_pc.get("at") or 0)
+    pr = d.get("procs") or {}
+    sabu_age = time.time() - (_sabu.get("at") or 0)
+    ok_pc = _pc_alive()
+    ok_crab = crab_age < 150 and bool(d.get("watching"))
+    rows = [
+        ("🖥 세력트래커", ok_pc, "🟢 켜짐" if ok_pc else "⚪ 꺼짐 → PC·세력트래커 켜기"),
+        ("🔎 실시간 조건검색", ok_crab, f"🟢 감시 중 ({str(d.get('at', ''))[11:16]})" if ok_crab else "⚪ 안 옴 → 세력트래커 재시작·HTS 로그인 확인"),
+    ]
+    if d.get("missing") is not None:
+        miss = d.get("missing") or []
+        rows.append(("📋 HTS 조건식", not miss, "🟢 다 있음" if not miss else f"⚠️ 없음: {', '.join(miss)} → HTS [조건식 저장]"))
+    if pr.get("at"):
+        rows.append(("🤖 Claude 앱", bool(pr.get("claude")), "🟢 켜짐" if pr.get("claude") else "⚪ 꺼짐 → 18:43 리포트 못 함, 켜 주세요"))
+        rows.append(("🌐 크롬", bool(pr.get("chrome")), "🟢 켜짐" if pr.get("chrome") else "⚪ 꺼짐 → 크롬 + OPEN BOOK 곰발바닥 탭 켜기"))
+    else:
+        rows.append(("🤖 Claude 앱 · 🌐 크롬", False, "❓ 확인 못 함 (새 crab_pc.py로 세력트래커 재시작 필요)"))
+    ok_sabu = _sabu.get("at") and sabu_age < 300
+    rows.append(("🐾 사부님 곰발 수집", bool(ok_sabu),
+                 f"🟢 받는 중 ({datetime.fromtimestamp(_sabu['at'], KST).strftime('%H:%M')})" if ok_sabu
+                 else "⚪ 안 옴 → 크롬 OPEN BOOK 곰발바닥 탭 · 로그인 · Tampermonkey 확인"))
+    all_ok = all(r[1] for r in rows)
+    lines = [("✅" if all_ok else "⚠️") + f" 🌅 장전 점검 ({now.strftime('%m/%d %H:%M')})" + (" — 모두 정상" if all_ok else " — 확인 필요")]
+    lines += [f"{'✅' if ok else '❌'} {nm}: {txt}" for nm, ok, txt in rows]
+    send_telegram("\n".join(lines))
 
 
 def _ensure_close_check_sent_today():
