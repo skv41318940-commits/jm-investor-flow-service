@@ -20139,18 +20139,38 @@ def sabu_gom_day(day: str):
     except Exception as e:
         return {"ok": False, "error": str(e)[:200], "rows": []}
     end = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=14)).strftime("%Y-%m-%d")
+    # ⚡ 2026-12-10 속도 개선 — 오늘(또는 미래) 날짜는 다음날 자료가 없으니 성과 계산 건너뜀 (목록 바로 보이게)
+    #    지난 날짜는 종목별 한투 일봉을 4개씩 동시에 받고, 5일치가 다 차면 영구 캐시
+    no_perf = day >= now_kst().strftime("%Y-%m-%d")
+
+    def _bars(code: str):
+        k5 = (code, day, "full")
+        if k5 in _sabu_perf_cache:
+            return _sabu_perf_cache[k5]
+        key = (code, day, now_kst().strftime("%Y-%m-%d %H"))
+        bars = _sabu_perf_cache.get(key)
+        if bars is None:
+            bars = [b for b in (_regular_daily(code, day, end, cache=True).get("candles") or []) if b["date"] > day]
+            if len(_sabu_perf_cache) > 5000:
+                _sabu_perf_cache.clear()
+            _sabu_perf_cache[(code, day, "full") if len(bars) >= 5 else key] = bars
+        return bars
+
+    bars_map: dict = {}
+    if not no_perf:
+        codes = [r["code"] for r in rows]
+        try:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for c, bs in zip(codes, ex.map(_bars, codes)):
+                    bars_map[c] = bs
+        except Exception as e:
+            print(f"[sabu-gom/day] 성과 계산 실패: {e}")
     out = []
     for r in rows:
         base = float(r.get("price") or 0)
         perf = {}
-        key = (r["code"], day, now_kst().strftime("%Y-%m-%d %H"))
         try:
-            bars = _sabu_perf_cache.get(key)
-            if bars is None:
-                bars = [b for b in (_regular_daily(r["code"], day, end, cache=True).get("candles") or []) if b["date"] > day]
-                _sabu_perf_cache[key] = bars
-                if len(_sabu_perf_cache) > 5000:
-                    _sabu_perf_cache.clear()
+            bars = bars_map.get(r["code"]) or []
             pct = lambda x: round((x / base - 1) * 100, 2) if base and x else None
             if bars:
                 b1 = bars[0]
@@ -20171,4 +20191,4 @@ def sabu_gom_day(day: str):
     win = [x for x in out if x["white"] and x.get("d1_high") is not None]
     summary["d1_high_3pct_win"] = f'{sum(1 for x in win if x["d1_high"] >= 3)}/{len(win)}' if win else None
     out.sort(key=lambda x: (not x["white"], -(x.get("rate") or 0)))
-    return {"ok": True, "day": day, "rows": out, "summary_white": summary}
+    return {"ok": True, "day": day, "rows": out, "summary_white": summary, "perf_pending": no_perf}
