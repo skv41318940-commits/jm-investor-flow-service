@@ -5891,7 +5891,8 @@ def _ensure_pre_check_sent_today():
     d = _crab_pc.get("data") or {}
     crab_age = time.time() - (_crab_pc.get("at") or 0)
     pr = d.get("procs") or {}
-    sabu_age = time.time() - (_sabu.get("at") or 0)
+    sabu_last = max(_sabu.get("at") or 0, _sabu.get("ping_at") or 0)  # 장 밖엔 살아있음 신호(ping)로
+    sabu_age = time.time() - sabu_last
     ok_pc = _pc_alive()
     ok_crab = crab_age < 150 and bool(d.get("watching"))
     rows = [
@@ -5906,9 +5907,14 @@ def _ensure_pre_check_sent_today():
         rows.append(("🌐 크롬", bool(pr.get("chrome")), "🟢 켜짐" if pr.get("chrome") else "⚪ 꺼짐 → 크롬 + OPEN BOOK 곰발바닥 탭 켜기"))
     else:
         rows.append(("🤖 Claude 앱 · 🌐 크롬", False, "❓ 확인 못 함 (새 crab_pc.py로 세력트래커 재시작 필요)"))
-    ok_sabu = _sabu.get("at") and sabu_age < 300
-    rows.append(("🐾 사부님 곰발 수집", bool(ok_sabu),
-                 f"🟢 받는 중 ({datetime.fromtimestamp(_sabu['at'], KST).strftime('%H:%M')})" if ok_sabu
+    ok_sabu = sabu_last and sabu_age < 300
+    if not ok_sabu and not _sabu.get("ping_at"):
+        # 🙋 2026-12-11 JM: 스크립트는 그대로(08:58부터 수집) · 장전엔 JM이 새로고침 1번 → 실패 말고 안내만
+        rows.append(("🐾 사부님 곰발 수집", True, "ℹ️ 08:58부터 수집 시작 → 크롬 OPEN BOOK 곰발바닥 탭 새로고침 1번 해 두기"))
+        ok_sabu = None
+    if ok_sabu is not None:
+      rows.append(("🐾 사부님 곰발 수집", bool(ok_sabu),
+                 f"🟢 스크립트 살아있음 ({datetime.fromtimestamp(sabu_last, KST).strftime('%H:%M')})" if ok_sabu
                  else "⚪ 안 옴 → 크롬 OPEN BOOK 곰발바닥 탭 · 로그인 · Tampermonkey 확인"))
     all_ok = all(r[1] for r in rows)
     lines = [("✅" if all_ok else "⚠️") + f" 🌅 장전 점검 ({now.strftime('%m/%d %H:%M')})" + (" — 모두 정상" if all_ok else " — 확인 필요")]
@@ -20066,6 +20072,9 @@ def _sabu_load_today(day: str):
 
 @app.post("/api/sabu-gom/snap")
 def sabu_gom_snap(payload: dict):
+    if payload.get("ping"):  # 🩺 2026-12-11: 장 밖 '크롬·스크립트 살아있음' 신호 (기록은 안 함)
+        _sabu["ping_at"] = time.time()
+        return {"ok": True, "ping": True}
     return _sabu_ingest(payload)
 
 
