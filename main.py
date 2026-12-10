@@ -18322,12 +18322,90 @@ def _nxt_candidates() -> list:
     return out[:120]
 
 
+# 🌅 NXT 프리장 전 종목 상승률 순위 (2026-12-11 JM) — PC 키움 opt10027(거래소구분 NXT)
+_PRE_ETF = re.compile(r"KODEX|TIGER|KBSTAR|RISE|ACE |^ACE|SOL |^SOL|HANARO|ARIRANG|KOSEF|PLUS |^PLUS|TIMEFOLIO|ETN|레버리지|인버스|선물|채권")
+
+
+def _pre_rank_marks() -> dict:
+    """어제(가장 최근 저장일) 사부님 흰 ⚪ · JM곰발 🐾 · 곰발 🐻"""
+    marks: dict = {}
+    try:
+        last = (supabase.table("sabu_gom_daily").select("day").eq("kind", "close").order("day", desc=True).limit(1)
+                .execute().data or [])
+        if last:
+            d0 = last[0]["day"]
+            for r in (supabase.table("sabu_gom_daily").select("code,kind,white").eq("day", d0).limit(1000).execute().data or []):
+                if r["kind"] == "close" and r.get("white"):
+                    marks.setdefault(r["code"], set()).add("⚪")
+                if r["kind"] == "jm":
+                    marks.setdefault(r["code"], set()).add("🐾")
+    except Exception as e:
+        print(f"[pre_rank] 표시 실패: {e}")
+    try:
+        _gd, gitems = _gom_prev_day_items()
+        for c in gitems:
+            marks.setdefault(c, set()).add("🐻")
+    except Exception:
+        pass
+    return marks
+
+
+def _pre_rank_rows(limit: int = 30) -> dict:
+    r = _pc_task_results.get("nxt_rank") or {}
+    rows = [x for x in (r.get("rows") or []) if x.get("price") and x.get("pct") is not None and x.get("volume")
+            and not _PRE_ETF.search(x.get("name") or "")]
+    rows.sort(key=lambda x: -x["pct"])
+    marks = _pre_rank_marks() if rows else {}
+    out = [{**x, "value_eok": round(x["price"] * x["volume"] / 1e8, 1), "marks": "".join(sorted(marks.get(x["code"], set())))}
+           for x in rows[:limit]]
+    return {"at": r.get("at"), "got": r.get("got"), "ex": r.get("ex"), "n": len(rows), "rows": out}
+
+
+@app.get("/api/nxt-pre-rank")
+def nxt_pre_rank(run: int = 0, limit: int = 30):
+    """🌅 프리장 상승 랭킹 보기 · run=1이면 PC에 지금 조회 맡김 (몇 초 뒤 다시 보기)"""
+    if run:
+        with _bpc_lock:
+            _bpc["tasks"].append({"kind": "nxt_rank", "ex": "2", "pages": 2})
+        return {"ok": True, "queued": True, "pc_alive": time.time() - _bpc["alive_at"] < 20,
+                "msg": "PC에 맡겼어요 — 5~10초 뒤 run 없이 다시 열어 보세요"}
+    return {"ok": True, **_pre_rank_rows(limit)}
+
+
+def _pre_rank_telegram(day: str):
+    d = _pre_rank_rows(20)
+    if not d["rows"]:
+        return False
+    lines = [f"🌅 프리장 상승 TOP {len(d['rows'])} (NXT 전 종목 · {str(d.get('at') or '')[:5]} 기준 · 거래 {d['n']}종목)",
+             "━━━━━━━━━━━━"]
+    for i, x in enumerate(d["rows"], 1):
+        mk = f" {x['marks']}" if x["marks"] else ""
+        lines.append(f"{i}. {x.get('name') or x['code']}{mk} {x['pct']:+.2f}% · {x['price']:,}원 · {x['value_eok']:,.1f}억")
+    lines.append("※ ⚪ 어제 사부님 흰 · 🐾 어제 JM곰발 · 🐻 어제 곰발 · ETF 제외 · 프리장은 거래가 적어 방향 참고용")
+    return send_telegram("\n".join(lines))
+
+
 def _run_nxt_premarket():
     now = now_kst()
     if now.weekday() >= 5:
         return
     hm = (now.hour, now.minute)
     day = now.strftime("%Y-%m-%d")
+    # 🌅 2026-12-11: 프리장 전 종목 상승 랭킹 — 08:10 · 08:30 · 08:44 PC 조회 → 08:46 텔레그램
+    if time.time() - _bpc["alive_at"] < 20:
+        for slot, (h1, m1) in (("r1", (8, 10)), ("r2", (8, 30)), ("r3", (8, 44))):
+            if (h1, m1) <= hm < (8, 50) and not _brief_already_sent(f"job_prerank_{slot}", day):
+                _mark_brief_sent(f"job_prerank_{slot}", day)
+                with _bpc_lock:
+                    _bpc["tasks"].append({"kind": "nxt_rank", "ex": "2", "pages": 2})
+                break
+    if (8, 46) <= hm <= (8, 59) and not _brief_already_sent("pre_rank_tg", day):
+        rr = _pc_task_results.get("nxt_rank") or {}
+        if rr.get("got") and time.time() - rr["got"] <= 600:
+            if _pre_rank_telegram(day):
+                _mark_brief_sent("pre_rank_tg", day)
+        elif hm >= (8, 55):
+            _mark_brief_sent("pre_rank_tg", day)
     if (8, 15) <= hm < (8, 40) and not _brief_already_sent("job_nxt_gom_pre", day):
         _mark_brief_sent("job_nxt_gom_pre", day)
         threading.Thread(target=_nxt_gom_prefetch, daemon=True).start()
