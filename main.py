@@ -20092,9 +20092,11 @@ _sabu_closed: set = set()  # 이미 저장한 날짜
 
 
 def _sabu_close_save(day: str, src_at: str, stocks: list):
-    """15:30 이후 처음 들어온 곰발바닥 = 장마감 기준 → sabu_gom_daily에 하루 1번 저장"""
+    """15:31 이후 처음 들어온 곰발바닥 = 정규장 마감 기준 → sabu_gom_daily에 하루 1번 저장
+    ⏰ 2026-12-11 JM: 15:30:12 스냅샷은 종가 단일가 결과 반영 전이었음 (12/10: 15:31에 에스엠·네오셈 등 7종목 흰↔회 바뀜)
+       → 15:31:00 이후 첫 스냅샷으로 저장 (NXT 애프터는 15:40부터라 그 전이면 딱 정규장 종가)"""
     hms = src_at[11:19] if len(src_at) >= 19 else now_kst().strftime("%H:%M:%S")
-    if day in _sabu_closed or hms < "15:30:00" or not stocks:
+    if day in _sabu_closed or hms < "15:31:00" or not stocks:
         return
     try:
         ex = supabase.table("sabu_gom_daily").select("code").eq("day", day).eq("kind", "close").limit(1).execute().data
@@ -20128,6 +20130,25 @@ def sabu_gom_days():
 
 
 _sabu_perf_cache: dict = {}
+
+
+# 🐻 JM곰발 (키움 HTS 조건식) 정규장 마감 목록 — PC(crab_pc)가 15:31에 한 번 검색해서 보냄 (2026-12-11 JM)
+@app.post("/api/jm-gom/close")
+def jm_gom_close(payload: dict):
+    day = str(payload.get("day") or now_kst().strftime("%Y-%m-%d"))[:10]
+    at = str(payload.get("at") or now_kst().strftime("%Y-%m-%d %H:%M:%S"))
+    items = [x for x in (payload.get("stocks") or []) if x.get("code")]
+    if not items:
+        return {"ok": False, "error": "종목 없음"}
+    rows = [{"day": day, "kind": "jm", "code": x["code"], "name": x.get("name"),
+             "price": x.get("price") or None, "rate": x.get("rate"), "src_at": at} for x in items]
+    try:
+        supabase.table("sabu_gom_daily").delete().eq("day", day).eq("kind", "jm").execute()  # 그날 목록을 통째로 바꿈
+        supabase.table("sabu_gom_daily").upsert(rows, on_conflict="day,kind,code").execute()
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+    print(f"[jm_gom] 📅 {day} JM곰발 정규장 마감 {len(rows)}종목 저장 · {at}")
+    return {"ok": True, "day": day, "n": len(rows)}
 
 
 @app.get("/api/sabu-gom/day")
@@ -20191,4 +20212,23 @@ def sabu_gom_day(day: str):
     win = [x for x in out if x["white"] and x.get("d1_high") is not None]
     summary["d1_high_3pct_win"] = f'{sum(1 for x in win if x["d1_high"] >= 3)}/{len(win)}' if win else None
     out.sort(key=lambda x: (not x["white"], -(x.get("rate") or 0)))
-    return {"ok": True, "day": day, "rows": out, "summary_white": summary, "perf_pending": no_perf}
+    # 🐻 JM곰발 대조 (2026-12-11) — 사부님 목록에 JM곰발도 잡았는지 + JM곰발에만 있는 종목
+    jm = None
+    try:
+        jr = (supabase.table("sabu_gom_daily").select("code,name,price,rate,src_at").eq("day", day).eq("kind", "jm")
+              .limit(500).execute().data or [])
+    except Exception:
+        jr = []
+    if jr:
+        jcodes = {r["code"] for r in jr}
+        for x in out:
+            x["jm"] = x["code"] in jcodes
+        scodes = {x["code"] for x in out}
+        whites = [x for x in out if x["white"]]
+        greys = [x for x in out if not x["white"]]
+        jm = {"total": len(jr), "src_at": jr[0].get("src_at"),
+              "white_hit": sum(1 for x in whites if x["jm"]), "white_total": len(whites),
+              "grey_hit": sum(1 for x in greys if x["jm"]),
+              "white_miss": [{"code": x["code"], "name": x["name"]} for x in whites if not x["jm"]],
+              "only": [{"code": r["code"], "name": r.get("name"), "rate": r.get("rate")} for r in jr if r["code"] not in scodes]}
+    return {"ok": True, "day": day, "rows": out, "summary_white": summary, "perf_pending": no_perf, "jm": jm}
