@@ -14258,7 +14258,7 @@ def _prev_sig_sets() -> tuple:
 # ⚡ 단타 검색기 5종 키 (2026-11-07) — crab 큰형님 자전거 · small 완빨 · bong3 봉삼이 · gomt 곰발 통합 · big 곰발
 CRAB_KEYS = ("big",)  # 🗑 2026-11-23 JM: 단타 검색기(crab·small·bong3·gomt) 삭제 → 곰발만 (꽃게·역배정초·신고거래량은 따로)
 # 📈 데이 트레이딩 오른쪽 칸 6개 (2026-12-07 JM) — 완빨 · 애프터완빨 · 큰형님 자전거 · 곰발 · 불타는 곰발 · 역배정초
-DT_KEYS = ("wan", "awan", "bike", "big", "fire", "yeok")
+DT_KEYS = ("wan", "awan", "bike", "big", "jmg", "fire", "yeok")  # 🐾 2026-12-11 JM곰발 추가
 
 
 # 🦀 오늘 꽃게에 한 번이라도 잡힌 종목 (편입 + 이탈) — 다음 날 08:40 NXT 프리마켓에 씀
@@ -20162,7 +20162,11 @@ def sabu_gom_day(day: str):
     end = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=14)).strftime("%Y-%m-%d")
     # ⚡ 2026-12-10 속도 개선 — 오늘(또는 미래) 날짜는 다음날 자료가 없으니 성과 계산 건너뜀 (목록 바로 보이게)
     #    지난 날짜는 종목별 한투 일봉을 4개씩 동시에 받고, 5일치가 다 차면 영구 캐시
-    no_perf = day >= now_kst().strftime("%Y-%m-%d")
+    # ⚡ 2026-12-11: 자정 넘어도 다음 거래일 09:00 전이면 다음날 자료가 없으니 건너뜀 (12/11 01시에 12/10 화면이 느렸음)
+    _nd = datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)
+    while _nd.weekday() >= 5:
+        _nd += timedelta(days=1)
+    no_perf = now_kst().strftime("%Y-%m-%d %H:%M") < _nd.strftime("%Y-%m-%d") + " 09:00"
 
     def _bars(code: str):
         k5 = (code, day, "full")
