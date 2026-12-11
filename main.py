@@ -14301,7 +14301,7 @@ def _prev_sig_sets() -> tuple:
 # ⚡ 단타 검색기 5종 키 (2026-11-07) — crab 큰형님 자전거 · small 완빨 · bong3 봉삼이 · gomt 곰발 통합 · big 곰발
 CRAB_KEYS = ("big",)  # 🗑 2026-11-23 JM: 단타 검색기(crab·small·bong3·gomt) 삭제 → 곰발만 (꽃게·역배정초·신고거래량은 따로)
 # 📈 데이 트레이딩 오른쪽 칸 6개 (2026-12-07 JM) — 완빨 · 애프터완빨 · 큰형님 자전거 · 곰발 · 불타는 곰발 · 역배정초
-DT_KEYS = ("wan", "awan", "bike", "big", "jmg", "fire", "yeok")  # 🐾 2026-12-11 JM곰발 추가
+DT_KEYS = ("wan", "awan", "bike", "big", "jmg", "fire", "yeok", "sgom")  # 🐾 2026-12-11 JM곰발 · 저녁 🐾 작은곰발(sgom) 추가
 
 
 # 🦀 오늘 꽃게에 한 번이라도 잡힌 종목 (편입 + 이탈) — 다음 날 08:40 NXT 프리마켓에 씀
@@ -14807,6 +14807,31 @@ def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = Tr
             return False
         return OCHG[t] >= -1 and C[t] >= m5[t] * 1.026
 
+    def gom_1211(t):
+        """🐻 곰발 (2026-12-11 JM 확정 · 키움 신호 수식 '곰발'과 같음 · 코리아써키트 사부님 점 8/8 일치)
+        cA 어제까지 26봉 거래대금 500억 · cW 몸통(시가 or 종가) 5이평 위 · cE 5이평 데드크로스 아님 · cF 종가 ≥ 2봉전 종가
+        cG 26봉 안 +8% 양봉 · cH 1·2봉전 5이평 하락 · cJ 오늘 −2.5% 이상
+        cK 어제 +4% 미만 / 어제 +4~15%면 오늘 +10% 이상 / 어제 +15% 초과면 오늘 0% 이상 · cV 거래량 전일보다 증가"""
+        if t < 30 or m5[t - 3] is None or not C[t - 1] or not C[t - 2]:
+            return False
+        if not (max(A[t - 26:t]) >= 5e10):
+            return False
+        if not (C[t] > m5[t] or O[t] > m5[t]):
+            return False
+        if not (C[t] >= m5[t] or C[t - 1] < m5[t - 1]):
+            return False
+        if not (C[t] >= C[t - 2] and C[t] >= C[t - 1] * 0.975):
+            return False
+        if not (max(CHG[t - 25:t + 1]) >= 8):
+            return False
+        if not (m5[t - 1] < m5[t - 2] or m5[t - 2] < m5[t - 3]):
+            return False
+        y = C[t - 1] / C[t - 2] - 1
+        r = C[t] / C[t - 1] - 1
+        if not (y < 0.04 or (y <= 0.15 and r >= 0.10) or (y > 0.15 and r >= 0)):
+            return False
+        return V[t] > V[t - 1]
+
     def crab_new(t):
         """🦀 꽃게 (2026-11-21 확정 · HTS 검색기/수식관리 '꽃게' A~R과 같음)"""
         if t < 39 or m5[t - 4] is None:
@@ -14829,10 +14854,9 @@ def _sig_compute(b: list, C: list, H: list, O: list, A: list, yeok_a1: bool = Tr
 
     for t in range(max(6, n - 1) if last_only else 6, n):  # last_only = 마지막 봉만 (분봉 신호 시각 찾기용, 2026-11-22)
         # 🐻 곰발 · 🦀 꽃게 (2026-11-22 교체 — 옛 곰발·곰발 통합 삭제)
-        if (gom_ao(t) if ao else gom_new(t)):  # 🇰🇷 국내 = A~O (2026-12-07) · 🌎 해외 = 예전 곰발 그대로
+        if (gom_1211(t) if ao else gom_new(t)):  # 🇰🇷 국내 = 12/11 새 곰발 (A~O 대체) · 🌎 해외 = 예전 곰발 그대로
             g_dates.append(b[t]["date"])
-        if crab_new(t):
-            k_dates.append(b[t]["date"])
+        # 🦀 꽃게 신호 삭제 (2026-12-11 JM — 새 곰발로 통일, 화면에서도 뺌)
         # ▲ 역배정초
         # ▲ 역배정초 확정 (2026-11-22 JM): A1(BB300 상단 2일 연속 상승)을 뺀 공식 = 사부님과 같음 (테스트1이 정답)
         #   ◆ 역배정초2 = 예전 공식 (A1 포함) — 진한 보라로 같이 표시
