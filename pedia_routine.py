@@ -1,11 +1,11 @@
 """
 pedia_routine.py — 📚 JM 백과사전 프로그램 1번째 기능: 루틴 알람 (2026-11-30 JM)
 ──────────────────────────────────────────────────────
-가이드북 '하루 루틴' 표의 화·목·토 칸을 @jm_pedia_bot(JM 루틴)으로 보냄.
+가이드북 '하루 루틴' 표를 월~금(2026-12-21 변경, 원래 화·목·토) @jm_pedia_bot(JM 루틴)으로 보냄.
 그냥 알림이 아니라, 볼 곳으로 바로 가는 링크 버튼을 같이 붙임.
 
-· 월·수·금은 이투스 앱에서 직접 묶어 쓰므로 보내지 않음 (JM)
-· 주식 알림과 다르게 토요일에도 보냄 (주식 쪽 send_telegram은 주말 OFF라서 따로 보냄)
+· 토요일은 JM 자유시간이라 보내지 않음, 일요일도 안 보냄 (2026-12-21 JM)
+· 주식 쪽 send_telegram과 별개 봇으로 보냄
 · 보낸 기록은 telegram_sent_log에 'pedia:시각'으로 남겨서 서버가 재시작돼도 두 번 안 감
 · 환경변수: PEDIA_BOT_TOKEN · PEDIA_CHAT_ID
 
@@ -23,7 +23,7 @@ import requests
 PEDIA_BOT_TOKEN = os.environ.get("PEDIA_BOT_TOKEN", "")
 PEDIA_CHAT_ID = os.environ.get("PEDIA_CHAT_ID", "")
 
-ROUTINE_DAYS = {1: "화", 3: "목", 5: "토"}  # weekday(): 월=0 … 일=6
+ROUTINE_DAYS = {0: "월", 1: "화", 2: "수", 3: "목", 4: "금"}  # weekday(): 월=0 … 일=6 · 2026-12-21 JM: 평일 매일, 토요일은 자유시간이라 끔
 SEND_WINDOW_MIN = 10  # 정각을 놓쳐도(서버 재시작 등) 10분 안이면 보냄
 
 # 🔗 채널 홈 화면 (JM이 준 주소 · 2026-11-30)
@@ -159,7 +159,7 @@ def setup(app, supabase, now_kst):
             print("[pedia_routine] JOBS_ENABLED=0 → 루틴 알람 꺼짐")
             return
         threading.Thread(target=_loop, daemon=True).start()
-        print("[pedia_routine] 📚 루틴 알람 시계 시작 (화·목·토)")
+        print("[pedia_routine] 📚 루틴 알람 시계 시작 (월~금)")
 
     @app.get("/api/pedia-routine")
     def pedia_routine_status():
@@ -171,7 +171,7 @@ def setup(app, supabase, now_kst):
                   "links": len(buttons), "sent": f"pedia:{_hm(h, m)}" in sent}
                  for h, m, body, buttons in ROUTINE_TTS]
         return {"ok": True, "now": now.strftime("%Y-%m-%d %H:%M:%S"),
-                "today": "보내는 날 (" + ROUTINE_DAYS[now.weekday()] + ")" if today_on else "쉬는 날 (화·목·토만)",
+                "today": "보내는 날 (" + ROUTINE_DAYS[now.weekday()] + ")" if today_on else "쉬는 날 (월~금만)",
                 "token_set": bool(PEDIA_BOT_TOKEN), "chat_set": bool(PEDIA_CHAT_ID),
                 "clock": _state, "items": items}
 
