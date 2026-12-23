@@ -12425,6 +12425,18 @@ def new_highs_endpoint(raw: bool = False):
 _minute_mem: dict = {}
 
 
+def _trim_cache(d: dict, keep: int):
+    """🧠 메모리 캐시를 keep개만 남김 — 값이 (받은 시각, ...) 모양이라 오래 전에 받은 것부터 버림 (2026-12-23 · Render 512MB 재시작 대책)"""
+    try:
+        if len(d) <= keep:
+            return
+        old = sorted(d.items(), key=lambda kv: (kv[1][0] if isinstance(kv[1], tuple) and kv[1] else 0))
+        for k, _ in old[: len(d) - keep]:
+            d.pop(k, None)
+    except Exception:
+        d.clear()
+
+
 _minute_sig: dict = {}  # 빈 곳 있는 날 직전 모양 (두 번 똑같으면 진짜 빈 시간)
 
 
@@ -12554,8 +12566,7 @@ def _minute_day_cached(code: str, day: str, market: str = "J") -> dict:
                 supabase.table("minute_candles_cache").upsert({"code": code, "day": day, "candles": out["candles"]}).execute()
             except Exception:
                 pass
-    if len(_minute_mem) > 3000:
-        _minute_mem.clear()
+    _trim_cache(_minute_mem, 500)  # 🧠 2026-12-23: 3000개 → 500개 (512MB 넘어서 재시작되던 원인 · 오래된 것부터 버림)
     return out
 
 
@@ -12621,8 +12632,18 @@ def _run_al_minute_save():
                 time.sleep(0.2)
             except Exception:
                 pass
+            finally:
+                # 🧠 2026-12-23: DB에 보관했으니 메모리에서는 바로 비움 (300종목 분봉을 들고 있다가 20:2x에 512MB 넘던 원인)
+                for k_ in ((c, day), (c, day, "UN")):
+                    _minute_mem.pop(k_, None)
+                _kal.pop((c, day), None)
         print(f"[al_save] {day} 통합 분봉 {ok}/{len(todo)}종목 보관")
         _al_viewed.clear()
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -17839,13 +17860,13 @@ def pc_task_result(payload: dict):
             if d < today_ or now_kst().strftime("%H:%M") >= "20:05":
                 if len(cs) >= 200:
                     _save_al_day(code_, d, cs)
-        if len(_kal) > 4000:
-            _kal.clear()
+        _trim_cache(_kal, 300)  # 🧠 2026-12-23: 4000개 → 300개 (오래된 것부터 버림 · 지난 날짜는 DB에 있음)
         payload = {k: v for k, v in payload.items() if k != "days"}
     if kind == "minute":  # ⏱ 3분봉 보관 (2026-11-12) — 큰 데이터라 결과 기록엔 개수만
         for code, rows in (payload.get("data") or {}).items():
             if rows:
                 _min_store[code] = (time.time(), rows)
+        _trim_cache(_min_store, 300)  # 🧠 2026-12-23: 3분봉 보관도 300종목까지
         payload = {k: v for k, v in payload.items() if k != "data"}
         payload["받은종목"] = len(_min_store)
     _pc_task_results[kind] = {**payload, "got": time.time()}
